@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "profile": "elk",
+  "sourceRevision": "6d456fb00bfdde87c70f504b3d008888885405aa",
+  "stackVersion": "9.5.7",
+  "phases": [
+    {
+      "phase": "baseline",
+      "submitted": 40,
+      "indexed": 40,
+      "errors": 0,
+      "errorRate": 0.0,
+      "capturedAt": "2026-12-06T11:31:02.460017+00:00"
+    },
+    {
+      "phase": "error-burst",
+      "submitted": 40,
+      "indexed": 40,
+      "errors": 20,
+      "errorRate": 0.5,
+      "capturedAt": "2026-12-06T11:31:14.791860+00:00"
+    },
+    {
+      "phase": "recovery",
+      "submitted": 40,
+      "indexed": 40,
+      "errors": 0,
+      "errorRate": 0.0,
+      "capturedAt": "2026-12-06T11:31:26.966987+00:00"
+    }
+  ],
+  "checks": {
+    "retentionConfigured": true,
+    "ingestCredentialScoped": true,
+    "tlsVerified": true,
+    "unauthenticatedRejected": true,
+    "viewerWriteDenied": true,
+    "redactionVerified": true
+  },
+  "cleanup": {
+    "containersAbsent": true,
+    "networkAbsent": true,
+    "volumesAbsent": true,
+    "imagesAbsent": true,
+    "privateRuntimeRemoved": true,
+    "ownedBrowsersAbsent": true
+  },
+  "scope": "synthetic single-node functional lab; not production capacity or availability",
+  "screenshots": [
+    {
+      "file": "baseline-kibana.png",
+      "sha256": "15f5ab6ce98ecc0bf63105b3878613dafb5afb42cfc2f8eadf027e4bf10c134f",
+      "width": 1600,
+      "height": 1100
+    },
+    {
+      "file": "error-burst-kibana.png",
+      "sha256": "cf0074da2a22b8ceb62769d10fe9a0be6535d75fbec147c239a4b5f2e2e6e240",
+      "width": 1600,
+      "height": 1100
+    },
+    {
+      "file": "recovery-kibana.png",
+      "sha256": "c30f98ff516c768625274b664ee77003fbd2ffe971603ddf7391969f51d2026e",
+      "width": 1600,
+      "height": 1100
+    }
+  ]
+}

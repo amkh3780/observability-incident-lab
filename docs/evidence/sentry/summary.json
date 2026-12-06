@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "profile": "sentry",
+  "scope": "synthetic self-hosted error-triage lab; not production capacity or availability",
+  "sourceRevision": "360b176ec85b7ea04fd92fd8336b81b6e1f8b62f",
+  "upstreamVersion": "26.11.0",
+  "upstreamCommit": "ed4000de385bcd8393f588b28bd320d512b2f165",
+  "archiveSha256": "d50d17e82f338a480411ac09853962fedc076447bd8d2da5ea50b9e690b75d52",
+  "measuredAt": "2026-12-06T13:45:48.284721+00:00",
+  "resources": {
+    "cpuCount": 4,
+    "memAvailableMiB": 14719,
+    "freeDiskGiB": 67.963
+  },
+  "checks": {
+    "installMonitoringDisabled": true,
+    "beaconDisabled": true,
+    "loopbackOnly": true,
+    "syntheticEventIngested": true,
+    "privacyCanaryAbsent": true,
+    "issueSeenInUI": true,
+    "statusMutationVerified": true
+  },
+  "cleanup": {
+    "containersAbsent": true,
+    "volumesAbsent": true,
+    "networkAbsent": true,
+    "privateRuntimeRemoved": true,
+    "ownedBrowsersAbsent": true,
+    "ownedSwapAbsent": true
+  },
+  "screenshots": [
+    {
+      "file": "sentry-issues.png",
+      "sha256": "c18a4562df1dc7f6dd8418eb6e87beb5bf4e01844e67b246d07692cb04b2a839",
+      "width": 1600,
+      "height": 1100
+    },
+    {
+      "file": "sentry-issue-detail.png",
+      "sha256": "4efa6d1361df5805ab26cefda8591636ea8b0bf43b0bd966f3e34a69f8801adb",
+      "width": 1600,
+      "height": 1100
+    }
+  ]
+}
