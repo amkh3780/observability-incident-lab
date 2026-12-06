@@ -1,0 +1,18 @@
+{
+  "formatVersion": 1,
+  "platform": "linux-amd64",
+  "tools": {
+    "gitleaks": {
+      "version": "v8.30.1",
+      "url": "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz",
+      "sha256": "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
+      "format": "tar.gz",
+      "member": "gitleaks"
+    }
+  },
+  "actions": {
+    "checkout": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "setupPython": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+    "uploadArtifact": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+  }
+}

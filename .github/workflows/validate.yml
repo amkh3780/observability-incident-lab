@@ -1,0 +1,43 @@
+name: Static security validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout all history without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Reject private paths in the complete tree and history
+        run: python3 tools/security/check_paths.py --full-history
+      - name: Install hash-locked parser and checksum-pinned secret scanner
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/security/requirements.txt
+          python3 tools/install.py gitleaks
+      - name: Scan complete tree and history without publishing findings
+        run: python3 tools/security/check_secrets.py --full-history
+      - name: Test publication and installer boundaries
+        run: python3 -m unittest discover -s tools/security -p 'test_*.py' -v
+      - name: Run available offline profile and foundation tests
+        run: |
+          if [ -d tests ]; then
+            python3 -m unittest discover -s tests -p 'test_*.py' -v
+          fi

@@ -8,7 +8,7 @@ A small TLS-authenticated Elasticsearch, Logstash and Kibana deployment receives
 
 ## Sentry
 
-Use a reviewed, immutable official self-hosted release with installer issue reporting and beacons disabled. Generate synthetic exceptions with default PII collection disabled and a strict event scrubber. Screenshots must show actual issue grouping and triage. The official minimum is four CPUs, 16 GB RAM, 16 GB swap and 20 GB free disk; downloaded images and installation also need headroom. Resource checks must pass before starting services. The two profiles do not run concurrently on one host.
+Use a reviewed, immutable official self-hosted release with installer issue reporting and beacons disabled. Generate synthetic exceptions with default PII collection disabled and a strict event scrubber. Screenshots must show actual issue grouping and triage. The full upstream deployment requires four CPUs and 16 GB RAM; the officially supported errors-only profile has a lower installer floor of two CPUs and 7,000 MiB RAM. This lab targets errors-only (issue grouping and triage, excluding traces, profiling and replay), retains a 16 GiB swap requirement and requires 20 GiB free disk after swap allocation. Downloaded images and installation also need headroom. Resource checks must pass before starting services. The two profiles do not run concurrently on one host.
 
 ## Runtime ownership
 
@@ -25,3 +25,5 @@ Static CI validates source and the full Git history for secrets. Runtime publica
 - [Elastic Docker Compose installation](https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-elasticsearch-docker-compose)
 - [Sentry self-hosted requirements](https://develop.sentry.dev/self-hosted/)
 - [GitHub-hosted runner resources](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+
+- [Official Sentry errors-only mode](https://develop.sentry.dev/self-hosted/optional-features/errors-only/)
