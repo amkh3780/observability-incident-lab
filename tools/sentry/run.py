@@ -25,7 +25,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 GIB = 1024 ** 3
-BROWSER_STAGES = {'configuration', 'launch', 'identity', 'context', 'tls-login', 'fixture-setup', 'sdk-ingestion', 'grouping', 'backend-privacy', 'issues-screenshot', 'status-mutation', 'detail-screenshot', 'proof', 'cleanup'}
+BROWSER_STAGES = {'configuration', 'launch', 'identity', 'context', 'tls-login', 'login-goto', 'login-email', 'login-password', 'login-submit', 'login-redirect', 'fixture-setup', 'sdk-ingestion', 'grouping', 'backend-privacy', 'issues-screenshot', 'status-mutation', 'detail-screenshot', 'proof', 'cleanup'}
+SENTRY_REPORTING_OVERRIDE = 'SENTRY_SDK_CONFIG = {**SENTRY_SDK_CONFIG, "dsn": None, "backend_dsn": None, "relay_dsn": None, "sentry_mirror_dsn": None}'
 OWNER_LABEL = 'io.incident-lab.owner'
 # Exact service names from the checksum-verified official 26.11.0 Compose.
 KNOWN_SERVICES = frozenset('''
@@ -217,6 +218,29 @@ def inventory_summary(containers, volumes, declared, project, owner):
             'volumeGroups': [{'declared': key[0], 'ownerMatches': key[1], 'projectMatches': key[2], 'anonymousNameShape': key[3], 'referencingServices': list(key[4]), 'count': count} for key, count in sorted(volume_groups.items())]}
 
 
+def browser_diagnostic(stderr):
+    fields = {'email', 'username', 'password', 'submit', 'forms', 'alerts'}
+    codes = {'ERR_CERT_AUTHORITY_INVALID', 'ERR_CERT_COMMON_NAME_INVALID', 'ERR_CERT_DATE_INVALID', 'ERR_SSL_PROTOCOL_ERROR', 'ERR_CONNECTION_REFUSED', 'ERR_CONNECTION_RESET', 'ERR_NAME_NOT_RESOLVED', 'ERR_ABORTED', 'ERR_FAILED', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EPROTO', 'SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'none-recognized'}
+    for line in stderr[-65536:].splitlines():
+        if not line.startswith(b'SENTRY_BROWSER_DIAGNOSTIC '): continue
+        try:
+            value = json.loads(line[len(b'SENTRY_BROWSER_DIAGNOSTIC '):])
+            if set(value) != {'stage', 'errorKind', 'networkCode', 'requestNetworkCode', 'navigationStatus', 'fieldCounts', 'visibleFieldCounts', 'pathClass', 'apiRouteKind', 'apiStatus'}: continue
+            if value['stage'] not in BROWSER_STAGES or value['errorKind'] not in {'Error', 'TimeoutError', 'AssertionError', 'TypeError', 'Other'} or value['networkCode'] not in codes or value['requestNetworkCode'] not in codes: continue
+            if value['pathClass'] not in {'auth', 'setup', 'other', 'unknown'} or value['apiRouteKind'] not in {'organizations', 'teams', 'projects', 'keys', 'issues', 'latest-event', 'resolve', 'none'}: continue
+            api_status = value['apiStatus']
+            if type(api_status) is not int or not (api_status == -1 or 100 <= api_status <= 599): continue
+            status = value['navigationStatus']
+            if type(status) is not int or not (status == -1 or 100 <= status <= 599): continue
+            counts = value['fieldCounts']
+            if not isinstance(counts, dict) or set(counts) != fields or not all(type(count) is int and -1 <= count <= 1000 for count in counts.values()): continue
+            visible = value['visibleFieldCounts']
+            if not isinstance(visible, dict) or set(visible) != fields or not all(type(count) is int and -1 <= count <= 1000 for count in visible.values()): continue
+            return value
+        except (ValueError, TypeError): continue
+    return None
+
+
 def browser_identity(pid):
     raw = Path(f'/proc/{pid}/stat').read_text()
     fields = raw[raw.rfind(')') + 2:].split()
@@ -272,7 +296,10 @@ class Rehearsal:
             match = re.fullmatch(rb'SENTRY_BROWSER_FAILED ([a-z-]+)', line)
             if match and match[1].decode() in BROWSER_STAGES:
                 self.stage = 'browser-' + match[1].decode()
-                return
+                break
+        diagnostic = browser_diagnostic(stderr)
+        if diagnostic:
+            print('SENTRY_BROWSER_DIAGNOSTIC ' + json.dumps(diagnostic, sort_keys=True), flush=True)
 
     def dc(self, *args, **kwargs):
         return self.command(['docker', 'compose', '--env-file', '.env', '-p', self.project, *args], cwd=self.stack, **kwargs)
@@ -355,7 +382,9 @@ class Rehearsal:
         source = re.sub(r'^system.secret-key:.*$', 'system.secret-key: ' + json.dumps(changes['SENTRY_SYSTEM_SECRET_KEY']), source, flags=re.M)
         config.write_text(source + '\nmail.backend: dummy\nsystem.url-prefix: ' + self.base + '\n')
         server = self.stack / 'sentry/sentry.conf.py'
-        server.write_text((self.stack / 'sentry/sentry.conf.example.py').read_text() + '\nSENTRY_BEACON = False\nSENTRY_AIR_GAP = True\nSENTRY_SDK_CONFIG = {"dsn": None}\nSECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")\nSESSION_COOKIE_SECURE = True\nCSRF_COOKIE_SECURE = True\nCSRF_TRUSTED_ORIGINS = [' + repr(self.base) + ']\n')
+        server_defaults = (self.stack / 'sentry/sentry.conf.example.py').read_text()
+        require('from sentry.conf.server import *' in server_defaults, 'Expected upstream server defaults import missing')
+        server.write_text(server_defaults + '\nSENTRY_BEACON = False\nSENTRY_AIR_GAP = True\n' + SENTRY_REPORTING_OVERRIDE + '\nSECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")\nSESSION_COOKIE_SECURE = True\nCSRF_COOKIE_SECURE = True\nCSRF_TRUSTED_ORIGINS = [' + repr(self.base) + ']\n')
         nginx = self.stack / 'nginx.conf'
         text = nginx.read_text(); require(text.count('listen 80;') == 1, 'Unexpected upstream Nginx configuration')
         text = text.replace('listen 80;', 'listen 80;\n        listen 443 ssl;\n        ssl_certificate /etc/sentry-lab/server.pem;\n        ssl_certificate_key /etc/sentry-lab/server.key;\n        ssl_protocols TLSv1.2 TLSv1.3;')
@@ -455,7 +484,7 @@ class Rehearsal:
         self.verify_inventory()
         self.stage = 'verify-effective-runtime-privacy'
         print('SENTRY_STAGE ' + self.stage, flush=True)
-        script = 'assert settings.SENTRY_BEACON is False; assert settings.SENTRY_AIR_GAP is True; assert not settings.SENTRY_SDK_CONFIG.get("dsn"); print("RUNTIME_PRIVACY_VERIFIED")'
+        script = 'assert settings.SENTRY_BEACON is False; assert settings.SENTRY_AIR_GAP is True; assert all(settings.SENTRY_SDK_CONFIG.get(key) is None for key in ("dsn", "backend_dsn", "relay_dsn", "sentry_mirror_dsn")); assert all(key in settings.SENTRY_SDK_CONFIG for key in ("release", "environment")); print("RUNTIME_PRIVACY_VERIFIED")'
         effective = self.dc('exec', '-T', 'web', 'sentry', 'exec', '-c', script)
         require(b'RUNTIME_PRIVACY_VERIFIED' in effective.stdout, 'Effective runtime monitoring/beacon configuration not verified')
         # Verify the installer environment actually consumed the opt-out.

@@ -77,7 +77,7 @@ project, create volumes/configuration, generate Relay and server keys, build
 local images, bootstrap databases/queues/S3 and migrate schemas. The lab passes
 `--skip-user-creation --no-report-self-hosted-issues
 --apply-automatic-config-updates`, sets `REPORT_SELF_HOSTED_ISSUES=0`, and adds
-`SENTRY_BEACON=False`, `SENTRY_AIR_GAP=True`, disabled self-reporting DSNs and a
+`SENTRY_BEACON=False`, `SENTRY_AIR_GAP=True`, disabled explicit external SDK DSN targets and a
 dummy mail backend before installation. Optional CDN asset setup, GeoIP account
 updates and custom-CA downloads are not enabled. Image/package downloads still
 contact their registries; no claim of network disconnection is made.
@@ -120,3 +120,15 @@ foreign project/owner entries are rejected before any log read. Private log-tail
 classification is limited to 80 lines over five minutes, 20 seconds and a 64 KiB
 CLI output-file cap. Raw logs, paths, container IDs and configuration values are
 never echoed or published by this diagnostic path.
+
+The runtime SDK configuration preserves upstream `release` and `environment`
+metadata required to render the login UI. It clears explicit `dsn`,
+`backend_dsn`, `relay_dsn` and `sentry_mirror_dsn` targets and verifies this at
+runtime. Upstream local internal-project instrumentation may remain; this is not
+a claim that all self-instrumentation is disabled. Installer issue reporting is
+opted out and the external beacon is disabled separately.
+
+Browser failure diagnostics contain fixed login/API stage names, exception and
+recognized network-code enums, HTTP status numbers, URL path classes and total/
+visible form-field counts only. No field values, page text/HTML, raw errors,
+URLs or failure screenshots are saved or published.

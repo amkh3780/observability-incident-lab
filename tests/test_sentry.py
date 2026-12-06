@@ -185,6 +185,39 @@ class SentryBoundary(unittest.TestCase):
         summary = runner.inventory_summary([], owned + [{'Name': 'c' * 64, 'Labels': {}}], set(compose['volumes']), 'fixture-project', 'fixture-owner')
         self.assertEqual(summary['unexpectedVolumeCount'], 1)
 
+    def test_reporting_override_preserves_required_frontend_metadata(self):
+        original = {'release': 'fixture-release', 'environment': 'fixture-environment', 'dsn': 'private-target', 'backend_dsn': 'private-target', 'relay_dsn': 'private-target', 'sentry_mirror_dsn': 'private-target', 'upstreamOption': True}
+        namespace = {'SENTRY_SDK_CONFIG': original.copy()}
+        exec(runner.SENTRY_REPORTING_OVERRIDE, namespace)
+        configured = namespace['SENTRY_SDK_CONFIG']
+        self.assertEqual(configured['release'], original['release'])
+        self.assertEqual(configured['environment'], original['environment'])
+        self.assertTrue(configured['upstreamOption'])
+        self.assertTrue(all(configured[key] is None for key in ('dsn', 'backend_dsn', 'relay_dsn', 'sentry_mirror_dsn')))
+        self.assertEqual(original['dsn'], 'private-target')
+
+    def test_node_browser_diagnostic_never_echoes_input_content(self):
+        program = r"""
+const {failureDiagnostic,pathClass}=require('./tools/sentry/diagnostics.cjs');
+const diagnostic=failureDiagnostic('login-email',{name:'TimeoutError',message:'net::ERR_CERT_AUTHORITY_INVALID https://private-canary/path'}, {email:0,password:0,forms:0,username:'private-canary'},500,{visibleCounts:{email:0,password:0},pathClass:pathClass('https://private-canary/setup/wizard/'),apiRouteKind:'keys',apiStatus:403,requestNetworkCode:'ERR_CONNECTION_REFUSED'});
+if(JSON.stringify(diagnostic).includes('private-canary'))throw Error('private data retained');
+console.log(JSON.stringify(diagnostic));
+"""
+        result = subprocess.run(['node', '-e', program], cwd=ROOT, capture_output=True, check=True)
+        diagnostic = json.loads(result.stdout)
+        self.assertEqual(diagnostic['networkCode'], 'ERR_CERT_AUTHORITY_INVALID')
+        self.assertEqual(diagnostic['pathClass'], 'setup')
+        self.assertEqual(diagnostic['apiRouteKind'], 'keys')
+        self.assertEqual(diagnostic['apiStatus'], 403)
+        self.assertEqual(diagnostic['fieldCounts']['username'], -1)
+        self.assertEqual(diagnostic['visibleFieldCounts']['email'], 0)
+        accepted = runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC ' + result.stdout)
+        self.assertEqual(accepted, diagnostic)
+        for field, value in (('networkCode', 'private-canary'), ('apiRouteKind', 'private-canary'), ('navigationStatus', True), ('apiStatus', 1000), ('fieldCounts', {**diagnostic['fieldCounts'], 'email': 'private-canary'}), ('visibleFieldCounts', {**diagnostic['visibleFieldCounts'], 'email': True}), ('pathClass', '/private-canary')):
+            bad = {**diagnostic, field: value}
+            self.assertIsNone(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC ' + json.dumps(bad).encode()))
+        self.assertIsNone(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC ' + json.dumps({**diagnostic, 'url': 'private-canary'}).encode()))
+
     def test_exact_unit_disk_and_swap_gate(self):
         flags = {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave', 'sse4_1', 'sse4_2', 'popcnt', 'cx16', 'lahf_lm', 'abm'}
         measured = {'cpuCount': 4, 'memAvailableMiB': 9000}
@@ -238,7 +271,8 @@ require('./tools/sentry/capture.cjs');
             self.assertEqual(result.returncode, 1)
             self.assertEqual(marker.read_text(), 'closed')
             self.assertNotIn(b'fixture context failure', result.stderr)
-            self.assertEqual(result.stderr.strip(), b'SENTRY_BROWSER_FAILED context')
+            self.assertEqual(result.stderr.splitlines()[0], b'SENTRY_BROWSER_FAILED context')
+            self.assertEqual(runner.browser_diagnostic(result.stderr)['stage'], 'context')
 
     def test_bad_docker_metadata_does_not_skip_private_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:

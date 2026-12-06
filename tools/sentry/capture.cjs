@@ -6,9 +6,10 @@ const assert = require('node:assert/strict');
 const Sentry = require('@sentry/node');
 const {chromium} = require('playwright');
 const privateEvent = require('./privacy.cjs');
-const stages = new Set(['configuration', 'launch', 'identity', 'context', 'tls-login', 'fixture-setup', 'sdk-ingestion', 'grouping', 'backend-privacy', 'issues-screenshot', 'status-mutation', 'detail-screenshot', 'proof', 'cleanup']);
+const {stages, networkCode, pathClass, failureDiagnostic} = require('./diagnostics.cjs');
 let stage = 'configuration';
 let failedStage;
+let diagnostic;
 function enter(value) { assert.ok(stages.has(value)); stage = value; }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -56,7 +57,9 @@ async function emitSyntheticErrors(dsn, canary, base) {
   const canary = crypto.randomBytes(24).toString('hex');
   enter('launch');
   const server = await chromium.launchServer({headless: true, host: '127.0.0.1', args: ['--class=portfolio-' + config.owner]});
-  let browser;
+  let browser, page;
+  let navigationStatus = -1;
+  const diagnosticState = {apiRouteKind: 'none', apiStatus: -1};
   try {
     enter('identity');
     const browserProcess = server.process();
@@ -69,19 +72,36 @@ async function emitSyntheticErrors(dsn, canary, base) {
       try { return new URL(route.request().url()).origin === origin.origin ? route.continue() : route.abort(); }
       catch (_) { return route.abort(); }
     });
-    const page = await context.newPage();
-    enter('tls-login');
-    await page.goto(config.base + '/auth/login/', {waitUntil: 'domcontentloaded', timeout: 60000});
+    page = await context.newPage();
+    page.on('requestfailed', request => {
+      try {
+        if (new URL(request.url()).origin === origin.origin) {
+          const recognized = networkCode({message: request.failure()?.errorText});
+          if (recognized !== 'none-recognized') diagnosticState.requestNetworkCode = recognized;
+        }
+      } catch (_) { /* No request URL or error text leaves memory. */ }
+    });
+    enter('login-goto');
+    const response = await page.goto(config.base + '/auth/login/', {waitUntil: 'domcontentloaded', timeout: 60000});
+    navigationStatus = response?.status() ?? -1;
+    assert.ok(navigationStatus >= 200 && navigationStatus < 400);
+    enter('login-email');
     await page.locator('input[name="email"], input[name="username"]').fill(config.email);
+    enter('login-password');
     await page.locator('input[name="password"]').fill(config.password);
+    enter('login-submit');
     await page.locator('button[type="submit"], input[type="submit"]').first().click();
+    enter('login-redirect');
     await page.waitForURL(url => !url.pathname.includes('/auth/login'), {timeout: 60000});
     async function api(route, method = 'GET', body) {
+      diagnosticState.apiRouteKind = route === 'organizations/' ? 'organizations' : (/^organizations\/.+\/teams\/$/.test(route) ? 'teams' : (/^teams\/.+\/projects\/$/.test(route) ? 'projects' : (route.includes('/keys/') ? 'keys' : (route.includes('/issues/') ? 'issues' : (route.includes('/events/latest/') ? 'latest-event' : (route.startsWith('issues/') ? 'resolve' : 'none'))))));
+      diagnosticState.apiStatus = -1;
       const cookies = await context.cookies(config.base);
       const csrf = cookies.find(cookie => cookie.name === 'sc') || cookies.find(cookie => cookie.name === 'csrftoken');
       const response = await context.request.fetch(config.base + '/api/0/' + route, {method,
         headers: {'Referer': config.base + '/', ...(csrf ? {'X-CSRFToken': decodeURIComponent(csrf.value)} : {})},
         ...(body ? {data: body} : {}), timeout: 30000});
+      diagnosticState.apiStatus = response.status();
       if (!response.ok()) throw Error('Private fixture API request failed');
       return response.json();
     }
@@ -122,7 +142,26 @@ async function emitSyntheticErrors(dsn, canary, base) {
     fs.writeFileSync(path.join(config.runtime, 'proof.json'), JSON.stringify({syntheticEventIngested: true,
       privacyCanaryAbsent: true, issueSeenInUI: true, statusMutationVerified: true}), {flag: 'wx', mode: 0o600});
     await context.close();
-  } catch (error) { failedStage = stage; throw error; }
+  } catch (error) {
+    failedStage = stage;
+    let counts = {};
+    if (page) {
+      let timer;
+      try {
+        const selectors = {email: 'input[name="email"]', username: 'input[name="username"]', password: 'input[name="password"]', submit: 'button[type="submit"], input[type="submit"]', forms: 'form', alerts: '[role="alert"]'};
+        const counted = await Promise.race([
+          Promise.all(Object.entries(selectors).map(async ([name, selector]) => [name, await page.locator(selector).count(), await page.locator(':is(' + selector + '):visible').count()])),
+          new Promise((_, reject) => {timer = setTimeout(() => reject(Error('count deadline')), 1000);}),
+        ]);
+        counts = Object.fromEntries(counted.map(([name, count]) => [name, count]));
+        diagnosticState.visibleCounts = Object.fromEntries(counted.map(([name, , visible]) => [name, visible]));
+        diagnosticState.pathClass = pathClass(page.url());
+      } catch (_) { /* Missing/closed page is represented by -1, never HTML. */ }
+      finally { clearTimeout(timer); }
+    }
+    diagnostic = failureDiagnostic(failedStage, error, counts, navigationStatus, diagnosticState);
+    throw error;
+  }
   finally {
     enter('cleanup');
     // Independent cleanup paths: an SDK close failure must not skip Chromium.
@@ -141,4 +180,8 @@ async function emitSyntheticErrors(dsn, canary, base) {
     }
     // Keep private PID identity for independent group-absence verification.
   }
-})().catch(() => { console.error('SENTRY_BROWSER_FAILED ' + (failedStage || stage)); process.exitCode = 1; });
+})().catch(error => {
+  console.error('SENTRY_BROWSER_FAILED ' + (failedStage || stage));
+  console.error('SENTRY_BROWSER_DIAGNOSTIC ' + JSON.stringify(diagnostic || failureDiagnostic(failedStage || stage, error)));
+  process.exitCode = 1;
+});
