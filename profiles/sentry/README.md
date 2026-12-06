@@ -1,0 +1,72 @@
+# Official self-hosted Sentry: errors-only rehearsal
+
+This profile uses official Sentry self-hosted **26.11.0**, commit
+`ed4000de385bcd8393f588b28bd320d512b2f165`. The archive checksum is verified
+before safe extraction or execution. No script is piped from the network into a
+shell. `source.lock.json` records the immutable source archive; upstream image
+release tags remain mutable, so this is not an all-images-digest-pinned stack.
+
+The officially supported `errors-only` profile includes Issues, Alerts,
+Integrations, Dashboards, Releases and Errors. This lab verifies a small subset:
+real SDK exception ingestion, grouping, privacy filtering and issue resolution
+visible in Sentry's actual UI. Traces, profiles, replay, production capacity,
+notification delivery and service availability are outside its claims.
+
+```sh
+npm ci --prefix tools/sentry --no-audit --no-fund
+tools/sentry/node_modules/.bin/playwright install --with-deps chromium
+# Only on a fresh disposable GitHub-hosted Linux runner:
+python3 tools/sentry/run.py --output build/sentry-evidence
+```
+
+Requirements: Linux x86-64-v3/AVX2, Docker/Compose at the official minimum,
+Python/PyYAML, Node 22+, OpenSSL and `libnss3-tools`. The pinned installer's
+errors-only floor is 2 CPUs and 7000 MiB RAM. Our gate requires another 1 GiB
+available memory headroom, 16 GiB swap and 20 GiB free disk **after** allocating
+any additional swap. GB and GiB are not silently interchanged. The full-stack
+documentation's 16 GB RAM recommendation is not reinterpreted as a claim about
+this smaller supported profile. Actual resource measurements are printed first.
+An undersized runner fails before installation; no preinstalled software is
+deleted to manufacture free disk. Local execution is rejected.
+
+## Reviewed upstream installer boundary
+
+The source-pinned `install.sh` sources only its reviewed archive's `install/`
+scripts. Its stages check versions, pull release images, stop its Compose
+project, create volumes/configuration, generate Relay and server keys, build
+local images, bootstrap databases/queues/S3 and migrate schemas. The lab passes
+`--skip-user-creation --no-report-self-hosted-issues
+--apply-automatic-config-updates`, sets `REPORT_SELF_HOSTED_ISSUES=0`, and adds
+`SENTRY_BEACON=False`, `SENTRY_AIR_GAP=True`, disabled self-reporting DSNs and a
+dummy mail backend before installation. Optional CDN asset setup, GeoIP account
+updates and custom-CA downloads are not enabled. Image/package downloads still
+contact their registries; no claim of network disconnection is made.
+
+The official installer hardcodes six external volumes (`sentry-clickhouse`,
+`sentry-data`, `sentry-kafka`, `sentry-postgres`, `sentry-redis`,
+`sentry-seaweedfs`) and legacy migration names. A unique Compose project alone
+does not isolate them. Therefore this runner **requires an initially empty
+container/volume daemon on a fresh GitHub-hosted VM**. It records exact new
+container identities and known declared volumes, removes only those resources,
+and checks absence. It never uses global Docker prune. It must not be used on a
+shared/self-hosted runner or an operator's workstation.
+
+All generated `.env`, Relay credentials, server keys, fresh login credentials,
+browser state, logs and installer tree remain under a mode-0700 ignored runtime
+directory. The superuser password is supplied through CLI stdin, not command
+arguments. Default server and RPC signing secrets are replaced with fresh
+random values. Nginx retains internal HTTP for health checks but publishes only
+loopback HTTPS with a fresh certificate. The SDK and private browser trust that
+certificate; TLS verification is never disabled. The UI capture avoids settings,
+DSN and credential screens. Screenshots require human visual review before Git
+publication even after backend privacy canaries pass.
+
+Successful evidence is emitted only after owned containers, volumes, network,
+browser groups, private files and any allocated swap are verified absent. The
+closed publication helper permits only two original PNGs and a safe aggregate
+summary. Shared image layers/build cache can remain on the disposable VM. Failed
+or blocked runs must not be described as successful deployment evidence.
+
+Official references: [self-hosted requirements and monitoring](https://develop.sentry.dev/self-hosted/),
+[errors-only scope](https://develop.sentry.dev/self-hosted/optional-features/errors-only/),
+[pinned installer](https://github.com/getsentry/self-hosted/blob/ed4000de385bcd8393f588b28bd320d512b2f165/install.sh).

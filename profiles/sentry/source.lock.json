@@ -1,0 +1,9 @@
+{
+  "version": "26.11.0",
+  "commit": "ed4000de385bcd8393f588b28bd320d512b2f165",
+  "url": "https://codeload.github.com/getsentry/self-hosted/tar.gz/ed4000de385bcd8393f588b28bd320d512b2f165",
+  "sha256": "d50d17e82f338a480411ac09853962fedc076447bd8d2da5ea50b9e690b75d52",
+  "profile": "errors-only",
+  "documentation": "https://develop.sentry.dev/self-hosted/optional-features/errors-only/",
+  "imageScope": "Official release image tags are retained; this does not assert immutable image-digest pinning. Docker verifies registry content digests during pulls."
+}
