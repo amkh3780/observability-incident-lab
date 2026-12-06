@@ -52,6 +52,10 @@ organization API used by the native feed, then requires the actual visible
 exception message and resolved status. Browser failure diagnostics retain only
 closed route/status categories, bounded row counts and fixed JavaScript error
 types; response bodies, page text, URLs and error messages are not published.
+The native project bootstrap must include the expected accessible project.
+Organization-feed diagnostics remain separate from background project polling;
+ordering is explicitly by date. A single bounded re-navigation retries the
+original filters if the first visible-message wait times out.
 
 ```sh
 export PLAYWRIGHT_BROWSERS_PATH="$(pwd)/build/browser-cache"
