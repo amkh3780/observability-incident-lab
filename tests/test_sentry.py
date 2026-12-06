@@ -16,6 +16,28 @@ runner = importlib.util.module_from_spec(spec); spec.loader.exec_module(runner)
 
 
 class SentryBoundary(unittest.TestCase):
+    def test_official_null_internal_and_external_volume_shapes(self):
+        # The pinned 26.11.0 Compose has six external mappings and ten null
+        # internal declarations; missing environments occur on three services.
+        external = {name: {'external': True} for name in runner.EXTERNAL_VOLUMES}
+        internal = {name: None for name in ('sentry-symbolicator', 'sentry-nginx-www', 'sentry-vroom', 'sentry-taskbroker', 'sentry-secrets', 'sentry-smtp', 'sentry-nginx-cache', 'sentry-kafka-log', 'sentry-smtp-log', 'sentry-clickhouse-log')}
+        compose = {'services': {'absent': {}, 'null': {'environment': None}, 'mapped': {'environment': {'AWS_ACCESS_KEY_ID': 'sentry', 'AWS_SECRET_ACCESS_KEY': 'sentry', 'KEEP': None}}, 'listed': {'environment': ['AWS_ACCESS_KEY=old', 'AWS_SECRET_KEY=old', 'KEEP', 'EQUAL=a=b']}}, 'volumes': {**external, **internal, 'labeled': {'labels': ['existing=value']}}}
+        runner.configure_compose(compose, 'fixture-owner', 'fixture-access', 'fixture-secret')
+        for name in external: self.assertEqual(compose['volumes'][name], {'external': True})
+        for name in internal: self.assertEqual(compose['volumes'][name], {'labels': {runner.OWNER_LABEL: 'fixture-owner'}})
+        self.assertEqual(compose['volumes']['labeled']['labels']['existing'], 'value')
+        self.assertNotIn('environment', compose['services']['absent'])
+        self.assertEqual(compose['services']['null']['environment'], {})
+        self.assertEqual(compose['services']['mapped']['environment']['AWS_SECRET_ACCESS_KEY'], 'fixture-secret')
+        self.assertEqual(compose['services']['listed']['environment'], {'AWS_ACCESS_KEY': 'fixture-access', 'AWS_SECRET_KEY': 'fixture-secret', 'KEEP': None, 'EQUAL': 'a=b'})
+
+    def test_unexpected_compose_types_fail_closed(self):
+        for declaration in ('invalid', [], 1):
+            with self.assertRaises(RuntimeError): runner.configure_compose({'services': {}, 'volumes': {'invalid': declaration}}, 'owner', 'access', 'secret')
+        for environment in ('invalid', 1, [None], ['=value'], ['DUP=1', 'DUP=2']):
+            with self.assertRaises(RuntimeError): runner.configure_compose({'services': {'invalid': {'environment': environment}}, 'volumes': {}}, 'owner', 'access', 'secret')
+        with self.assertRaises(RuntimeError): runner.configure_compose({'services': {}, 'volumes': {'invalid': {'external': 'true'}}}, 'owner', 'access', 'secret')
+
     def test_exact_unit_disk_and_swap_gate(self):
         flags = {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave', 'sse4_1', 'sse4_2', 'popcnt', 'cx16', 'lahf_lm', 'abm'}
         measured = {'cpuCount': 4, 'memAvailableMiB': 9000}

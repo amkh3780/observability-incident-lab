@@ -56,6 +56,43 @@ def safe_archive(raw, destination, expected_sha):
         archive.extractall(destination, filter='data')
 
 
+def compose_key_values(value, field):
+    """Normalize Compose's mapping/list/null syntax before private changes."""
+    if value is None: return {}
+    if isinstance(value, dict): return value.copy()
+    require(isinstance(value, list), 'Unexpected Compose ' + field + ' shape')
+    result = {}
+    for item in value:
+        require(isinstance(item, str) and item.partition('=')[0], 'Unexpected Compose ' + field + ' entry')
+        key, separator, content = item.partition('=')
+        require(key not in result, 'Duplicate Compose ' + field + ' key')
+        result[key] = content if separator else None
+    return result
+
+
+def configure_compose(compose, owner, access, secret):
+    require(isinstance(compose, dict) and isinstance(compose.get('services'), dict), 'Unexpected Compose services shape')
+    for service in compose['services'].values():
+        require(isinstance(service, dict), 'Unexpected Compose service shape')
+        if 'environment' not in service: continue
+        environment = compose_key_values(service['environment'], 'environment')
+        for name in ('AWS_ACCESS_KEY_ID', 'AWS_ACCESS_KEY'):
+            if name in environment: environment[name] = access
+        for name in ('AWS_SECRET_ACCESS_KEY', 'AWS_SECRET_KEY'):
+            if name in environment: environment[name] = secret
+        service['environment'] = environment
+    volumes = compose.get('volumes', {})
+    require(isinstance(volumes, dict), 'Unexpected Compose volumes shape')
+    for name, declaration in volumes.items():
+        if declaration is None: declaration = {}; volumes[name] = declaration
+        require(isinstance(declaration, dict), 'Unexpected Compose volume declaration')
+        require(type(declaration.get('external', False)) is bool, 'Unexpected Compose external volume flag')
+        if not declaration.get('external', False):
+            declaration['labels'] = compose_key_values(declaration.get('labels'), 'volume labels')
+            declaration['labels'][OWNER_LABEL] = owner
+    return compose
+
+
 def browser_identity(pid):
     raw = Path(f'/proc/{pid}/stat').read_text()
     fields = raw[raw.rfind(')') + 2:].split()
@@ -129,16 +166,23 @@ class Rehearsal:
         measured['freeDiskGiB'] = round(shutil.disk_usage(ROOT).free / GIB, 3)
         self.measured = measured
 
+    def preparation_stage(self, phase):
+        require(phase in {'source-download', 'source-extraction', 'private-tls', 'private-config', 'compose-normalization', 'compose-resolution', 'volume-preclaim'}, 'Unknown preparation stage')
+        self.stage = 'prepare-' + phase
+        print('SENTRY_STAGE ' + self.stage, flush=True)
+
     def prepare(self):
-        self.stage = 'verified-official-source-and-private-configuration'
+        self.preparation_stage('source-download')
         with urllib.request.urlopen(self.lock['url'], timeout=90) as response:
             archive = response.read(10_000_001)
         require(len(archive) <= 10_000_000, 'Archive download too large')
+        self.preparation_stage('source-extraction')
         safe_archive(archive, self.private, self.lock['sha256'])
         self.stack = self.private / ('self-hosted-' + self.lock['commit'])
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0)); self.port = sock.getsockname()[1]
         self.base = f'https://localhost:{self.port}'
+        self.preparation_stage('private-tls')
         self.cert, self.key = self.private / 'server.pem', self.private / 'server.key'
         self.command(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '1',
                       '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
@@ -148,6 +192,7 @@ class Rehearsal:
         self.command(['certutil', '-N', '-d', 'sql:' + str(nss), '--empty-password'])
         self.command(['certutil', '-A', '-d', 'sql:' + str(nss), '-n', 'owned-sentry-lab', '-t', 'C,,', '-i', self.cert])
         self.env['NODE_EXTRA_CA_CERTS'] = str(self.cert)
+        self.preparation_stage('private-config')
         text = (self.stack / '.env').read_text()
         changes = {'COMPOSE_PROJECT_NAME': self.project, 'COMPOSE_PROFILES': 'errors-only',
                    'SENTRY_EVENT_RETENTION_DAYS': '1', 'SENTRY_BIND': f'127.0.0.1:{self.port}',
@@ -174,18 +219,13 @@ class Rehearsal:
         text = nginx.read_text(); require(text.count('listen 80;') == 1, 'Unexpected upstream Nginx configuration')
         text = text.replace('listen 80;', 'listen 80;\n        listen 443 ssl;\n        ssl_certificate /etc/sentry-lab/server.pem;\n        ssl_certificate_key /etc/sentry-lab/server.key;\n        ssl_protocols TLSv1.2 TLSv1.3;')
         nginx.write_text(text.replace('access_log /var/log/nginx/access.log main;', 'access_log off;'))
+        self.preparation_stage('compose-normalization')
         compose_path = self.stack / 'docker-compose.yml'; compose = yaml.safe_load(compose_path.read_text())
-        for service in compose['services'].values():
-            for name in ('AWS_ACCESS_KEY_ID', 'AWS_ACCESS_KEY'):
-                if name in service.get('environment', {}): service['environment'][name] = access
-            for name in ('AWS_SECRET_ACCESS_KEY', 'AWS_SECRET_KEY'):
-                if name in service.get('environment', {}): service['environment'][name] = secret
+        configure_compose(compose, self.owner, access, secret)
         compose['services']['nginx']['ports'] = [f'127.0.0.1:{self.port}:443']
         compose['services']['nginx']['volumes'] += [str(self.cert) + ':/etc/sentry-lab/server.pem:ro', str(self.key) + ':/etc/sentry-lab/server.key:ro']
-        for volume in compose.get('volumes', {}).values():
-            if not volume.get('external'):
-                volume.setdefault('labels', {})[OWNER_LABEL] = self.owner
         compose_path.write_text(yaml.safe_dump(compose, sort_keys=False))
+        self.preparation_stage('compose-resolution')
         resolved = json.loads(self.dc('config', '--format', 'json').stdout)
         for service in resolved['services'].values():
             for binding in service.get('ports', []): require(binding['host_ip'] == '127.0.0.1', 'Only loopback publication allowed')
@@ -193,6 +233,7 @@ class Rehearsal:
         require(EXTERNAL_VOLUMES <= self.volumes, 'Unexpected external volume contract')
         # Upstream installer hardcodes these names. Claim them explicitly on the
         # fresh runner before executing upstream code; deletion requires this label.
+        self.preparation_stage('volume-preclaim')
         for volume in sorted(EXTERNAL_VOLUMES):
             require(not self.command(['docker', 'volume', 'ls', '-q', '--filter', 'name=^' + volume + '$']).stdout.strip(), 'External volume already exists')
             self.command(['docker', 'volume', 'create', '--label', OWNER_LABEL + '=' + self.owner, volume])
