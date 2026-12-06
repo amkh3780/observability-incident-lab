@@ -7,7 +7,7 @@ const Sentry = require('@sentry/node');
 const {chromium} = require('playwright');
 const {setupPayload, verifySetup} = require('./setup.cjs');
 const privateEvent = require('./privacy.cjs');
-const {stages, networkCode, resourceKinds, pathClass, failureDiagnostic} = require('./diagnostics.cjs');
+const {stages, networkCode, resourceKinds, pathClass, ownedApiKind, feedSummary, jsKinds, failureDiagnostic} = require('./diagnostics.cjs');
 let stage = 'configuration';
 let failedStage;
 let diagnostic;
@@ -58,7 +58,7 @@ async function emitSyntheticErrors(dsn, canary, base) {
   const canary = crypto.randomBytes(24).toString('hex');
   enter('launch');
   const server = await chromium.launchServer({headless: true, host: '127.0.0.1', args: ['--class=portfolio-' + config.owner]});
-  let browser, page;
+  let browser, page, expectedIssueId;
   let navigationStatus = -1;
   const diagnosticState = {apiRouteKind: 'none', apiStatus: -1, blockedNavigationCount: 0, blockedResourceCount: 0, resourceFailures: {}, networkFailures: {}};
   try {
@@ -79,6 +79,37 @@ async function emitSyntheticErrors(dsn, canary, base) {
       catch (_) { return route.abort(); }
     });
     page = await context.newPage();
+    page.on('pageerror', error => {
+      diagnosticState.pageerrorCount = (diagnosticState.pageerrorCount || 0) + 1;
+      const kind = jsKinds.includes(error.name) ? error.name : 'Other';
+      diagnosticState.jsErrorKinds ||= {};
+      diagnosticState.jsErrorKinds[kind] = (diagnosticState.jsErrorKinds[kind] || 0) + 1;
+    });
+    page.on('console', message => {
+      if (message.type() === 'error') diagnosticState.consoleErrorCount = (diagnosticState.consoleErrorCount || 0) + 1;
+      // Do not access message.text(), arguments, location, or stack.
+    });
+    page.on('response', async response => {
+      const route = ownedApiKind(response.url(), origin.origin);
+      if (!route) return;
+      const status = response.status();
+      if (route === 'projects') diagnosticState.projectBootstrapStatus = status;
+      diagnosticState.browserResponses ||= [];
+      const previous = diagnosticState.browserResponses.find(item => item.route === route);
+      const count = previous ? previous.count + 1 : 1;
+      diagnosticState.browserResponses = diagnosticState.browserResponses.filter(item => item.route !== route);
+      diagnosticState.browserResponses.push({route, status, count});
+      diagnosticState.browserResponses = diagnosticState.browserResponses.slice(-3);
+      if ((route === 'organization-issues' || route === 'project-issues') && status === 200) {
+        let timer;
+        try {
+          const raw = await Promise.race([response.body(), new Promise((_, reject) => {timer = setTimeout(() => reject(Error('feed deadline')), 1000);})]);
+          diagnosticState.issueFeed = feedSummary(raw, status);
+        } catch (_) {diagnosticState.issueFeed = {seen: true, status};}
+        finally {clearTimeout(timer);}
+      }
+    });
+
     page.on('requestfailed', request => {
       try {
         if (new URL(request.url()).origin === origin.origin) {
@@ -156,9 +187,20 @@ async function emitSyntheticErrors(dsn, canary, base) {
     const event = await api(`issues/${issue.id}/events/latest/`);
     assert.equal(JSON.stringify(event).includes(canary), false);
     assert.ok(JSON.stringify(event).includes('synthetic-worker.cjs'));
+    expectedIssueId = String(issue.id);
+    assert.match(expectedIssueId, /^\d+$/);
+    const issueSelection = new URLSearchParams({project: String(project.id), query: 'environment:synthetic-lab', statsPeriod: '14d'});
+    enter('organization-feed');
+    await until(async () => {
+      const feed = await api(`organizations/${org}/issues/?${issueSelection.toString()}`);
+      return feed.find(value => String(value.id) === expectedIssueId && Number(value.count) >= 3);
+    });
+    Object.assign(diagnosticState, {browserResponses: [], issueFeed: {}, projectBootstrapStatus: -1, pageerrorCount: 0, consoleErrorCount: 0, jsErrorKinds: {}, resourceFailures: {}, networkFailures: {}, blockedNavigationCount: 0, blockedResourceCount: 0});
     enter('issues-navigation');
     navigationStatus = -1;
-    const issuesResponse = await page.goto(config.base + `/organizations/${org}/issues/?project=${project.id}`, {waitUntil: 'domcontentloaded', timeout: 60000});
+    const issuesLocation = new URL('/organizations/' + encodeURIComponent(org) + '/issues/', config.base);
+    issuesLocation.search = issueSelection.toString();
+    const issuesResponse = await page.goto(issuesLocation.toString(), {waitUntil: 'domcontentloaded', timeout: 60000});
     navigationStatus = issuesResponse?.status() ?? -1;
     assert.ok(navigationStatus >= 200 && navigationStatus < 300);
     enter('issues-title');
@@ -198,6 +240,12 @@ async function emitSyntheticErrors(dsn, canary, base) {
         diagnosticState.visibleCounts = Object.fromEntries(counted.map(([name, , visible]) => [name, visible]));
         diagnosticState.pathClass = pathClass(page.url());
         diagnosticState.originMatches = new URL(page.url()).origin === origin.origin;
+        const topology = {lists: page.locator('[data-test-id="issue-list"]:visible'), rows: page.locator('[data-test-id="group"]:visible'), selectableRows: page.getByLabel('Select Issue', {exact: true}), loading: page.getByRole('progressbar'), loadErrors: page.locator('[data-test-id="loading-error"]:visible'), emptyStates: page.locator('[data-test-id="empty-state"]:visible'), headers: page.locator('[data-test-id="event-issue-header"]:visible'), expectedDetailLinks: expectedIssueId ? page.locator('[data-issue-title-link][href*="/issues/' + expectedIssueId + '/"]:visible') : page.locator('[data-nonexistent-private-probe]'), syntheticType: page.getByText('SyntheticDependencyError', {exact: false}).filter({visible: true}), syntheticValue: page.getByText('Synthetic dependency unavailable', {exact: false}).filter({visible: true}), remainCalm: page.getByText(/Remain Calm/i).filter({visible: true}), somethingWrong: page.getByText(/Something went wrong/i).filter({visible: true})};
+        let topologyTimer;
+        try {
+          diagnosticState.issueTopology = await Promise.race([Promise.all(Object.entries(topology).map(async ([name, locator]) => [name, await locator.count()])).then(Object.fromEntries), new Promise((_, reject) => {topologyTimer = setTimeout(() => reject(Error('topology deadline')), 1000);})]);
+        } finally {clearTimeout(topologyTimer);}
+
       } catch (_) { /* Missing/closed page is represented by -1, never HTML. */ }
       finally { clearTimeout(timer); }
     }

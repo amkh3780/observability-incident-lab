@@ -263,6 +263,37 @@ console.log(JSON.stringify(diagnostic));
         for field,value in (('originMatches','private-canary'),('blockedNavigationCount',True),('resourceFailures',{**diagnostic['resourceFailures'],'private-canary':1}),('networkFailures',{**diagnostic['networkFailures'],'ERR_ABORTED':-1})):
             self.assertIsNone(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC '+json.dumps({**diagnostic,field:value}).encode()))
 
+    def test_closed_issue_feed_response_and_topology_diagnostics(self):
+        program = r"""
+const assert=require('node:assert/strict');
+const {ownedApiKind,feedSummary,failureDiagnostic}=require('./tools/sentry/diagnostics.cjs');
+const origin='https://localhost:12345';
+assert.equal(ownedApiKind(origin+'/api/0/organizations/private-canary/issues/?query=private-canary',origin),'organization-issues');
+assert.equal(ownedApiKind(origin+'/api/0/projects/private-canary/private-canary/issues/',origin),'project-issues');
+assert.equal(ownedApiKind('https://foreign.invalid/api/0/organizations/x/issues/',origin),null);
+assert.equal(ownedApiKind('https://private-canary@localhost:12345/api/0/organizations/x/issues/',origin),null);
+assert.equal(ownedApiKind(origin+'/private-canary',origin),null);
+const feed=feedSummary(Buffer.from(JSON.stringify([{title:'Synthetic dependency unavailable private-canary',id:'private-canary',secret:'private-canary'}])),200);
+assert.deepEqual(feed,{seen:true,status:200,rowCount:1,bodyWithinLimit:true,containsSynthetic:true});
+assert.equal(feedSummary(Buffer.alloc(65537),200).bodyWithinLimit,false);
+assert.equal(feedSummary(Buffer.from('{}'),200).rowCount,-1);
+const diagnostic=failureDiagnostic('issues-title',{name:'TimeoutError',message:'private-canary'}, {},200,{issueFeed:feed,pageerrorCount:1,consoleErrorCount:2,jsErrorKinds:{TypeError:1,'private-canary':5},issueTopology:{lists:1,rows:1,selectableRows:1,syntheticType:1,syntheticValue:0,'private-canary':5},browserResponses:[{route:'organization-issues',status:200,count:2,url:'private-canary'},{route:'private-canary',status:500,count:1}]});
+assert.ok(!JSON.stringify(diagnostic).includes('private-canary'));
+assert.equal(diagnostic.browserResponses.length,1);
+console.log(JSON.stringify(diagnostic));
+"""
+        result = subprocess.run(['node', '-e', program], cwd=ROOT, capture_output=True, check=True)
+        diagnostic = json.loads(result.stdout)
+        self.assertEqual(diagnostic['issueFeed']['rowCount'], 1)
+        self.assertTrue(diagnostic['issueFeed']['containsSynthetic'])
+        self.assertEqual(diagnostic['jsErrorKinds']['TypeError'], 1)
+        self.assertEqual(diagnostic['issueTopology']['syntheticValue'], 0)
+        self.assertEqual(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC ' + result.stdout), diagnostic)
+        changes = [('pageerrorCount',True),('consoleErrorCount',-1),('jsErrorKinds',{**diagnostic['jsErrorKinds'],'private-canary':1}),('browserResponses',[{'route':'private-canary','status':200,'count':1}]),('issueTopology',{**diagnostic['issueTopology'],'url':'private-canary'}),('issueFeed',{**diagnostic['issueFeed'],'containsSynthetic':'private-canary'})]
+        for field,value in changes:
+            self.assertIsNone(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC '+json.dumps({**diagnostic,field:value}).encode()))
+        self.assertIsNone(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC '+json.dumps({**diagnostic,'browserResponses':diagnostic['browserResponses']*4}).encode()))
+
     def test_exact_unit_disk_and_swap_gate(self):
         flags = {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave', 'sse4_1', 'sse4_2', 'popcnt', 'cx16', 'lahf_lm', 'abm'}
         measured = {'cpuCount': 4, 'memAvailableMiB': 9000}

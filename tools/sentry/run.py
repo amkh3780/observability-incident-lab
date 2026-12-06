@@ -25,7 +25,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 GIB = 1024 ** 3
-BROWSER_STAGES = {'configuration', 'launch', 'identity', 'context', 'tls-login', 'login-goto', 'login-email', 'login-password', 'login-submit', 'login-redirect', 'initial-setup', 'setup-navigation', 'setup-verification', 'fixture-setup', 'sdk-ingestion', 'grouping', 'backend-privacy', 'issues-screenshot', 'issues-navigation', 'issues-title', 'status-mutation', 'detail-navigation', 'detail-title', 'detail-status', 'detail-screenshot', 'proof', 'cleanup'}
+BROWSER_STAGES = {'configuration', 'launch', 'identity', 'context', 'tls-login', 'login-goto', 'login-email', 'login-password', 'login-submit', 'login-redirect', 'initial-setup', 'setup-navigation', 'setup-verification', 'fixture-setup', 'sdk-ingestion', 'grouping', 'organization-feed', 'backend-privacy', 'issues-screenshot', 'issues-navigation', 'issues-title', 'status-mutation', 'detail-navigation', 'detail-title', 'detail-status', 'detail-screenshot', 'proof', 'cleanup'}
 SENTRY_REPORTING_OVERRIDE = 'SENTRY_SDK_CONFIG = {**SENTRY_SDK_CONFIG, "dsn": None, "backend_dsn": None, "relay_dsn": None, "sentry_mirror_dsn": None}'
 OWNER_LABEL = 'io.incident-lab.owner'
 # Exact service names from the checksum-verified official 26.11.0 Compose.
@@ -225,7 +225,7 @@ def browser_diagnostic(stderr):
         if not line.startswith(b'SENTRY_BROWSER_DIAGNOSTIC '): continue
         try:
             value = json.loads(line[len(b'SENTRY_BROWSER_DIAGNOSTIC '):])
-            if set(value) != {'stage', 'errorKind', 'networkCode', 'requestNetworkCode', 'navigationStatus', 'fieldCounts', 'visibleFieldCounts', 'pathClass', 'apiRouteKind', 'apiStatus', 'originMatches', 'blockedNavigationCount', 'blockedResourceCount', 'resourceFailures', 'networkFailures'}: continue
+            if set(value) != {'stage', 'errorKind', 'networkCode', 'requestNetworkCode', 'navigationStatus', 'fieldCounts', 'visibleFieldCounts', 'pathClass', 'apiRouteKind', 'apiStatus', 'originMatches', 'blockedNavigationCount', 'blockedResourceCount', 'resourceFailures', 'networkFailures', 'pageerrorCount', 'consoleErrorCount', 'jsErrorKinds', 'issueTopology', 'browserResponses', 'issueFeed', 'projectBootstrapStatus'}: continue
             if value['stage'] not in BROWSER_STAGES or value['errorKind'] not in {'Error', 'TimeoutError', 'AssertionError', 'TypeError', 'Other'} or value['networkCode'] not in codes or value['requestNetworkCode'] not in codes: continue
             if value['pathClass'] not in {'auth', 'setup', 'onboarding', 'organization-issues', 'issue-detail', 'error', 'other', 'unknown'} or value['apiRouteKind'] not in {'setup-options', 'organizations', 'teams', 'projects', 'keys', 'issues', 'latest-event', 'resolve', 'none'}: continue
             api_status = value['apiStatus']
@@ -242,6 +242,17 @@ def browser_diagnostic(stderr):
             if not isinstance(resources, dict) or set(resources) != {'document', 'script', 'stylesheet', 'image', 'font', 'xhr', 'fetch', 'other'}: continue
             if not isinstance(failures, dict) or set(failures) != codes: continue
             if not all(type(count) is int and 0 <= count <= 1000000 for count in [*resources.values(), *failures.values()]): continue
+            if type(value['projectBootstrapStatus']) is not int or not (value['projectBootstrapStatus'] == -1 or 100 <= value['projectBootstrapStatus'] <= 599): continue
+            if not all(type(value[key]) is int and 0 <= value[key] <= 1000000 for key in ('pageerrorCount', 'consoleErrorCount')): continue
+            js = value['jsErrorKinds']; topology = value['issueTopology']; responses = value['browserResponses']; feed = value['issueFeed']
+            if not isinstance(js, dict) or set(js) != {'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'Error', 'Other'} or not all(type(count) is int and 0 <= count <= 1000000 for count in js.values()): continue
+            if not isinstance(topology, dict) or set(topology) != {'lists', 'rows', 'selectableRows', 'loading', 'loadErrors', 'emptyStates', 'headers', 'expectedDetailLinks', 'syntheticType', 'syntheticValue', 'remainCalm', 'somethingWrong'} or not all(type(count) is int and -1 <= count <= 1000 for count in topology.values()): continue
+            if not isinstance(responses, list) or len(responses) > 3: continue
+            if not all(isinstance(item, dict) and set(item) == {'route', 'status', 'count'} and item['route'] in {'organization-issues', 'project-issues', 'issue-detail', 'events', 'projects', 'members', 'setup-options', 'other-owned-api'} and type(item['status']) is int and 100 <= item['status'] <= 599 and type(item['count']) is int and 0 <= item['count'] <= 1000000 for item in responses): continue
+            if not isinstance(feed, dict) or set(feed) != {'seen', 'status', 'rowCount', 'containsSynthetic', 'bodyWithinLimit'}: continue
+            if not all(type(feed[key]) is bool for key in ('seen', 'containsSynthetic', 'bodyWithinLimit')): continue
+            if type(feed['status']) is not int or not (feed['status'] == -1 or 100 <= feed['status'] <= 599): continue
+            if type(feed['rowCount']) is not int or not -1 <= feed['rowCount'] <= 100: continue
             return value
         except (ValueError, TypeError): continue
     return None

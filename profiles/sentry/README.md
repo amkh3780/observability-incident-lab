@@ -46,6 +46,13 @@ real SDK exception ingestion, grouping, privacy filtering and issue resolution
 visible in Sentry's actual UI. Traces, profiles, replay, production capacity,
 notification delivery and service availability are outside its claims.
 
+The capture explicitly selects the synthetic project, environment and a 14-day
+window. It verifies the grouped issue through both the project API and the
+organization API used by the native feed, then requires the actual visible
+exception message and resolved status. Browser failure diagnostics retain only
+closed route/status categories, bounded row counts and fixed JavaScript error
+types; response bodies, page text, URLs and error messages are not published.
+
 ```sh
 export PLAYWRIGHT_BROWSERS_PATH="$(pwd)/build/browser-cache"
 npm ci --prefix tools/sentry --no-audit --no-fund
