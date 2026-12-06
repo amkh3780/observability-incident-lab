@@ -75,15 +75,19 @@ async function bounded(operation, milliseconds) {
     fs.writeFileSync(identityPath, JSON.stringify(identity) + '\n', {flag: 'wx', mode: 0o600});
     // The private websocket endpoint remains in memory; never log or persist it.
     browser = await chromium.connect(server.wsEndpoint());
-    const context = await browser.newContext({viewport: {width: 1600, height: 1100}, deviceScaleFactor: 1,
-      extraHTTPHeaders: {Authorization: 'Basic ' + Buffer.from(username+':'+password).toString('base64')}});
-    // Basic credentials may only travel to this verified TLS loopback origin.
+    const context = await browser.newContext({viewport: {width: 1600, height: 1100}, deviceScaleFactor: 1});
+    // Authentication is a real readonly Kibana login, scoped to this TLS origin.
     // External help, telemetry, font or CDN requests are blocked, never proxied.
     await context.route('**/*', route => {
       const requestURL = new URL(route.request().url());
       return requestURL.origin === target.origin ? route.continue() : route.abort();
     });
     const page = await context.newPage();
+    await page.goto(url + '/login', {waitUntil:'domcontentloaded', timeout:90000});
+    await page.getByLabel('Username', {exact:true}).fill(username, {timeout:90000});
+    await page.getByLabel('Password', {exact:true}).fill(password);
+    await page.getByRole('button', {name:'Log in', exact:true}).click();
+    await page.waitForURL(current => current.pathname !== '/login', {timeout:90000});
     await page.goto(url + '/app/dashboards#/view/'+encodeURIComponent(dashboard), {waitUntil:'domcontentloaded', timeout:90000});
     await page.getByText('Synthetic incident investigation', {exact:true}).first().waitFor({timeout:90000});
     for (const title of ['Indexed synthetic requests','Synthetic 503 errors','Completed scenario phases',
