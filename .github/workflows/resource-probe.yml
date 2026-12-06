@@ -1,0 +1,21 @@
+name: Resource preflight
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Report only aggregate disposable runner capacity
+        run: |
+          python3 - <<'PYTHON'
+          import os, pathlib, shutil
+          m = dict((line.split(':',1)[0], int(line.split()[1])) for line in pathlib.Path('/proc/meminfo').read_text().splitlines())
+          disk = shutil.disk_usage('.')
+          avx = ' avx2 ' in ' '+pathlib.Path('/proc/cpuinfo').read_text().replace('\n',' ')+' '
+          report = f"CPUs: {os.cpu_count()}\nTotal RAM MiB: {m['MemTotal']//1024}\nAvailable RAM MiB: {m['MemAvailable']//1024}\nSwap MiB: {m['SwapTotal']//1024}\nDisk free GiB: {disk.free//2**30}\nAVX2: {avx}\n"
+          print(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f: f.write('```text\n'+report+'```\n')
+          PYTHON
