@@ -87,7 +87,7 @@ async function emitSyntheticErrors(dsn, canary, base) {
     }
     enter('fixture-setup');
     let organizations = await api('organizations/');
-    if (!organizations.length) organizations = [await api('organizations/', 'POST', {name: 'Synthetic incident lab', slug: 'incident-lab'})];
+    if (!organizations.length) organizations = [await api('organizations/', 'POST', {name: 'Synthetic incident lab', slug: 'incident-lab', agreeTerms: true})];
     const org = organizations[0].slug;
     const teams = await api(`organizations/${org}/teams/`);
     const team = teams.find(value => value.slug === 'synthetic-lab') || await api(`organizations/${org}/teams/`, 'POST', {name: 'Synthetic lab', slug: 'synthetic-lab'});
