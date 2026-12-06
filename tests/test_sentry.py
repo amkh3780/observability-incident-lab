@@ -163,6 +163,28 @@ class SentryBoundary(unittest.TestCase):
         self.assertIn('"unexpectedVolumeCount": 1', output.getvalue())
         self.assertNotIn('private-canary', output.getvalue())
 
+    def test_exact_relay_parent_volumes_preserve_private_readonly_child(self):
+        override = json.loads((ROOT / 'profiles/sentry/relay-volume-contract.json').read_text())
+        child = {'type': 'bind', 'source': './relay', 'target': '/work/.relay', 'read_only': True}
+        compose = {'services': {'relay': {'image': '$RELAY_IMAGE', 'volumes': [child.copy(), {'type': 'bind', 'source': './geoip', 'target': '/geoip', 'read_only': True}]}}, 'volumes': {}}
+        runner.apply_relay_volume_overrides(compose, 'fixture-owner', override)
+        self.assertEqual(compose['services']['relay']['volumes'][0], child)
+        self.assertEqual({mount['target'] for mount in compose['services']['relay']['volumes']}, {'/work/.relay', '/geoip', '/etc/relay', '/work'})
+        self.assertEqual(set(compose['volumes']), {'sentry-relay-config', 'sentry-relay-work'})
+        self.assertTrue(all(volume['labels'][runner.OWNER_LABEL] == 'fixture-owner' for volume in compose['volumes'].values()))
+        with self.assertRaises(RuntimeError): runner.apply_relay_volume_overrides(compose, 'fixture-owner', override)
+        for field, value in (('image', 'ghcr.io/foreign/relay:26.11.0@' + override['indexDigest']), ('indexDigest', 'sha256:' + '0' * 64), ('imageVolumes', ['/etc/relay', '/unknown'])):
+            with self.assertRaises(RuntimeError): runner.apply_relay_volume_overrides(compose, 'fixture-owner', {**override, field: value})
+        changed = {**override, 'mappings': {**override['mappings'], 'arbitrary': '/unknown'}}
+        with self.assertRaises(RuntimeError): runner.apply_relay_volume_overrides(compose, 'fixture-owner', changed)
+        # Explicit declarations pass only with the verified owner; an unrelated
+        # anonymous mount continues to fail the global inventory contract.
+        owned = [{'Name': name, 'Labels': {runner.OWNER_LABEL: 'fixture-owner'}} for name in compose['volumes']]
+        summary = runner.inventory_summary([], owned, set(compose['volumes']), 'fixture-project', 'fixture-owner')
+        self.assertEqual(summary['unexpectedVolumeCount'], 0)
+        summary = runner.inventory_summary([], owned + [{'Name': 'c' * 64, 'Labels': {}}], set(compose['volumes']), 'fixture-project', 'fixture-owner')
+        self.assertEqual(summary['unexpectedVolumeCount'], 1)
+
     def test_exact_unit_disk_and_swap_gate(self):
         flags = {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave', 'sse4_1', 'sse4_2', 'popcnt', 'cx16', 'lahf_lm', 'abm'}
         measured = {'cpuCount': 4, 'memAvailableMiB': 9000}

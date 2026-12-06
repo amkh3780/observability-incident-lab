@@ -4,7 +4,7 @@ This profile uses official Sentry self-hosted **26.11.0**, commit
 `ed4000de385bcd8393f588b28bd320d512b2f165`. The archive checksum is verified
 before safe extraction or execution. No script is piped from the network into a
 shell. `source.lock.json` records the immutable source archive; upstream image
-release tags remain mutable except for the narrow Nginx override below, so this
+release tags remain mutable except for the narrow Nginx and Relay overrides below, so this
 is not an all-images-digest-pinned stack.
 
 
@@ -24,6 +24,21 @@ as fixed in 1.31.9+, and TLS 1.3 early-data excessive CPU usage
 1.31.10+. Applicability depends on enabled features. This patch does not imply a
 complete vulnerability audit of the remaining upstream stack. The immutable
 Sentry source archive/checksum and its errors-only profile remain unchanged.
+
+
+`relay-volume-contract.json` records a second narrow compatibility override.
+The [official Relay 26.11.0 Dockerfile](https://github.com/getsentry/relay/blob/26.11.0/Dockerfile.release)
+declares `VOLUME ["/etc/relay", "/work"]`; upstream Compose only binds its private
+configuration at the child `/work/.relay`. The lab explicitly mounts two named,
+owner-labeled parent volumes at `/etc/relay` and `/work`, preserving that exact
+read-only child bind. Docker initializes the parent volumes from the image's
+existing directory contents/ownership. These declarations prevent two otherwise
+anonymous mounts; they do not authorize any generic anonymous or foreign volume.
+The source checksum is recorded separately from the unchanged Sentry archive.
+Anonymous GHCR registry inspection independently confirmed those exact image
+volume paths and verified index/config bytes. The private `.env` pins only
+`RELAY_IMAGE` to that recorded release index digest, and resolved Compose output
+must match it before installation. Other upstream images remain unchanged.
 
 The officially supported `errors-only` profile includes Issues, Alerts,
 Integrations, Dashboards, Releases and Errors. This lab verifies a small subset:

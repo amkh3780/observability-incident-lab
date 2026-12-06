@@ -124,6 +124,26 @@ def apply_nginx_override(compose, override):
     compose['services']['nginx']['image'] = image
 
 
+def apply_relay_volume_overrides(compose, owner, override):
+    """Cover Relay's two proven image VOLUMEs, never arbitrary anonymous mounts."""
+    expected = {'sentry-relay-config': '/etc/relay', 'sentry-relay-work': '/work'}
+    require(override.get('schemaVersion') == 1 and override.get('service') == 'relay' and override.get('release') == '26.11.0' and override.get('mappings') == expected, 'Unexpected Relay volume override scope')
+    image, digest = override.get('image'), override.get('indexDigest')
+    require(isinstance(image, str) and re.fullmatch(r'ghcr\.io/getsentry/relay:26\.11\.0@sha256:[0-9a-f]{64}', image) and isinstance(digest, str) and image.endswith('@' + digest), 'Unexpected Relay image pin')
+    require(override.get('imageVolumes') == ['/etc/relay', '/work'], 'Unexpected Relay image volume metadata')
+    relay = compose['services']['relay']
+    require(relay.get('image') == '$RELAY_IMAGE' and isinstance(relay.get('volumes'), list), 'Unexpected upstream Relay image or mount shape')
+    mounts = relay['volumes']
+    require(any(isinstance(mount, dict) and mount.get('type') == 'bind' and mount.get('source') == './relay' and mount.get('target') == '/work/.relay' and mount.get('read_only') is True for mount in mounts), 'Relay private read-only child bind missing')
+    targets = {mount.get('target') if isinstance(mount, dict) else mount.split(':')[1] for mount in mounts}
+    require(not (set(expected.values()) & targets) and not (set(expected) & set(compose['volumes'])), 'Relay parent volume already overridden')
+    # Official Dockerfile.release declares /etc/relay and /work. Child bind
+    # /work/.relay remains read-only and unchanged over the named parent volume.
+    for name, target in expected.items():
+        compose['volumes'][name] = {'labels': {OWNER_LABEL: owner}}
+        mounts.append({'type': 'volume', 'source': name, 'target': target})
+
+
 def safe_container_status(entry, project, owner):
     """Reject foreign ownership before diagnostics or any container-log read."""
     labels = entry.get('Config', {}).get('Labels') or {}
@@ -314,7 +334,8 @@ class Rehearsal:
         self.env['NODE_EXTRA_CA_CERTS'] = str(self.cert)
         self.preparation_stage('private-config')
         text = (self.stack / '.env').read_text()
-        changes = {'COMPOSE_PROJECT_NAME': self.project, 'COMPOSE_PROFILES': 'errors-only',
+        relay_contract = json.loads((ROOT / 'profiles/sentry/relay-volume-contract.json').read_text())
+        changes = {'RELAY_IMAGE': relay_contract['image'], 'COMPOSE_PROJECT_NAME': self.project, 'COMPOSE_PROFILES': 'errors-only',
                    'SENTRY_EVENT_RETENTION_DAYS': '1', 'SENTRY_BIND': f'127.0.0.1:{self.port}',
                    'LAUNCHPAD_RPC_SHARED_SECRET': secrets.token_hex(32), 'SENTRY_SYSTEM_SECRET_KEY': secrets.token_hex(48),
                    'SENTRY_TASKWORKER_CONCURRENCY': '2', 'REPORT_SELF_HOSTED_ISSUES': '0'}
@@ -343,11 +364,13 @@ class Rehearsal:
         compose_path = self.stack / 'docker-compose.yml'; compose = yaml.safe_load(compose_path.read_text())
         configure_compose(compose, self.owner, access, secret)
         apply_nginx_override(compose, json.loads((ROOT / 'profiles/sentry/image-overrides.lock.json').read_text()))
+        apply_relay_volume_overrides(compose, self.owner, relay_contract)
         compose['services']['nginx']['ports'] = [f'127.0.0.1:{self.port}:443']
         compose['services']['nginx']['volumes'] += [str(self.cert) + ':/etc/sentry-lab/server.pem:ro', str(self.key) + ':/etc/sentry-lab/server.key:ro']
         compose_path.write_text(yaml.safe_dump(compose, sort_keys=False))
         self.preparation_stage('compose-resolution')
         resolved = json.loads(self.dc('config', '--format', 'json').stdout)
+        require(resolved['services']['relay']['image'] == relay_contract['image'], 'Resolved Relay image differs from the verified pin')
         for service in resolved['services'].values():
             for binding in service.get('ports', []): require(binding['host_ip'] == '127.0.0.1', 'Only loopback publication allowed')
         self.volumes = {value['name'] for value in resolved.get('volumes', {}).values()}
