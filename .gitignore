@@ -1,0 +1,23 @@
+# Private runtime and dependencies
+build/
+.runtime/
+node_modules/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.env
+*.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*kubeconfig*
+*.log
+*.dump
+*.bson
+.terraform/
+*.tfstate*
+.DS_Store
+
+artifacts/
