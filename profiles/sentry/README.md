@@ -46,18 +46,21 @@ The official installer hardcodes six external volumes (`sentry-clickhouse`,
 `sentry-data`, `sentry-kafka`, `sentry-postgres`, `sentry-redis`,
 `sentry-seaweedfs`) and legacy migration names. A unique Compose project alone
 does not isolate them. Therefore this runner **requires an initially empty
-container/volume daemon on a fresh GitHub-hosted VM**. It records exact new
-container identities and known declared volumes, removes only those resources,
-and checks absence. It never uses global Docker prune. It must not be used on a
+container/volume daemon on a fresh GitHub-hosted VM**. It precreates the six external volumes with a unique owner label, verifies
+that ownership, and gives declared internal volumes the same label. Container
+and network operations use the exact unique Compose project; external-volume
+deletion additionally requires the owner label. It checks owned-resource absence. It never uses global Docker prune. It must not be used on a
 shared/self-hosted runner or an operator's workstation.
 
 All generated `.env`, Relay credentials, server keys, fresh login credentials,
 browser state, logs and installer tree remain under a mode-0700 ignored runtime
 directory. The superuser password is supplied through CLI stdin, not command
-arguments. Default server and RPC signing secrets are replaced with fresh
-random values. Nginx retains internal HTTP for health checks but publishes only
+arguments. Default server, RPC and S3 credentials are replaced consistently with fresh
+random values in the private installer/configuration. Internal PostgreSQL keeps
+upstream trust authentication on the unexposed Compose network. Effective server
+monitoring/beacon settings are queried after startup. Nginx retains internal HTTP for health checks but publishes only
 loopback HTTPS with a fresh certificate. The SDK and private browser trust that
-certificate; TLS verification is never disabled. The UI capture avoids settings,
+certificate; browser requests outside the exact owned TLS origin are blocked; TLS verification is never disabled. The UI capture avoids settings,
 DSN and credential screens. Screenshots require human visual review before Git
 publication even after backend privacy canaries pass.
 
