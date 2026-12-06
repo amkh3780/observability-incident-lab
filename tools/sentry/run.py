@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Run the official errors-only stack on an EMPTY disposable GitHub-hosted VM."""
+import argparse
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import uuid
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+GIB = 1024 ** 3
+OWNER_LABEL = 'io.incident-lab.owner'
+EXTERNAL_VOLUMES = {'sentry-clickhouse', 'sentry-data', 'sentry-kafka', 'sentry-postgres', 'sentry-redis', 'sentry-seaweedfs'}
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def resources():
+    memory = {key: int(value) for key, value in re.findall(r'^(MemAvailable|MemTotal|SwapTotal):\s+(\d+)', Path('/proc/meminfo').read_text(), re.M)}
+    return {'cpuCount': os.cpu_count() or 0, 'memAvailableMiB': memory['MemAvailable'] // 1024,
+            'freeDiskGiB': round(shutil.disk_usage(ROOT).free / GIB, 3)}, memory
+
+
+def resource_gate(measured, memory, flags, free_bytes):
+    require(measured['cpuCount'] >= 2, 'errors-only requires at least two CPUs')
+    require(memory['MemTotal'] >= 7000 * 1024 and measured['memAvailableMiB'] >= 8024, 'errors-only RAM floor plus 1 GiB available headroom not met')
+    required = {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave', 'sse4_1', 'sse4_2', 'popcnt', 'cx16', 'lahf_lm'}
+    require(required <= flags and ('abm' in flags or 'lzcnt' in flags), 'x86-64-v3 CPU support is required')
+    needed_swap = 16 * GIB if memory['SwapTotal'] * 1024 < 16 * GIB else 0
+    require(free_bytes >= 20 * GIB + needed_swap, 'Need 20 GiB free disk after any 16 GiB swap allocation')
+    return needed_swap
+
+
+def safe_archive(raw, destination, expected_sha):
+    require(hashlib.sha256(raw).hexdigest() == expected_sha, 'Official archive checksum mismatch')
+    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+        require(sum(member.size for member in archive.getmembers()) < 50 * 1024 * 1024, 'Unexpected archive size')
+        archive.extractall(destination, filter='data')
+
+
+def browser_identity(pid):
+    raw = Path(f'/proc/{pid}/stat').read_text()
+    fields = raw[raw.rfind(')') + 2:].split()
+    return {'pid': pid, 'state': fields[0], 'pgid': int(fields[2]), 'starttime': fields[19]}
+
+
+class Rehearsal:
+    def __init__(self):
+        (ROOT / 'build').mkdir(exist_ok=True)
+        self.private = Path(tempfile.mkdtemp(prefix='private-sentry-', dir=ROOT / 'build'))
+        self.private.chmod(0o700)
+        self.stage = 'preflight'
+        self.owner = 'sentry-' + uuid.uuid4().hex
+        self.project = 'incident-' + uuid.uuid4().hex[:12]
+        self.log = (self.private / 'runtime.log').open('wb')
+        self.stack = None
+        self.swap = None
+        self.owns_daemon = False
+        self.volumes = set()
+        self.lock = json.loads((ROOT / 'profiles/sentry/source.lock.json').read_text())
+        self.env = {'PATH': os.environ['PATH'], 'LANG': 'C.UTF-8', 'CI': 'true', 'GITHUB_ACTIONS': 'true',
+                    'HOME': str(self.private / 'home'), 'TMPDIR': str(self.private / 'tmp'),
+                    'REPORT_SELF_HOSTED_ISSUES': '0', 'COMPOSE_PROJECT_NAME': self.project,
+                    'COMPOSE_PROFILES': 'errors-only', 'DOCKER_BUILDKIT': '1'}
+        for key in ('HOME', 'TMPDIR'):
+            Path(self.env[key]).mkdir(mode=0o700)
+
+    def command(self, arguments, *, data=None, timeout=180, check=True, cwd=None):
+        process = subprocess.Popen([str(x) for x in arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, cwd=cwd or ROOT, env=self.env, start_new_session=True)
+        try:
+            out, err = process.communicate(data, timeout=timeout)
+        except BaseException:
+            try: os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError: pass
+            try: process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                try: os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                process.communicate(timeout=5)
+            raise
+        self.log.write(out + err)
+        self.log.flush()
+        require(not check or process.returncode == 0, 'Command failed in ' + self.stage + '; diagnostics remain private')
+        return subprocess.CompletedProcess(arguments, process.returncode, out, err)
+
+    def dc(self, *args, **kwargs):
+        return self.command(['docker', 'compose', '--env-file', '.env', '-p', self.project, *args], cwd=self.stack, **kwargs)
+
+    def preflight(self):
+        measured, memory = resources()
+        print('SENTRY_PREFLIGHT ' + json.dumps(measured), flush=True)
+        require(os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted', 'Only a fresh GitHub-hosted disposable runner is supported')
+        require(sys.platform == 'linux' and os.uname().machine == 'x86_64', 'Only Linux x86-64 is supported')
+        flags = set(re.search(r'^flags\s*:\s*(.+)$', Path('/proc/cpuinfo').read_text(), re.M)[1].split())
+        swap_bytes = resource_gate(measured, memory, flags, shutil.disk_usage(ROOT).free)
+        for tool in ('docker', 'openssl', 'certutil', 'node', 'sudo'):
+            require(shutil.which(tool), 'Missing required executable ' + tool)
+        context = json.loads(self.command(['docker', 'context', 'inspect']).stdout)[0]
+        require(context['Endpoints']['docker']['Host'].startswith('unix://'), 'Remote Docker is forbidden')
+        require(not self.command(['docker', 'ps', '-aq']).stdout.strip(), 'Initial Docker containers must be empty')
+        require(not self.command(['docker', 'volume', 'ls', '-q']).stdout.strip(), 'Initial Docker volumes must be empty')
+        self.owns_daemon = True
+        if swap_bytes:
+            self.swap = self.private / 'owned.swap'
+            self.command(['fallocate', '-l', str(swap_bytes), self.swap])
+            self.swap.chmod(0o600)
+            self.command(['sudo', 'mkswap', self.swap])
+            self.command(['sudo', 'swapon', self.swap])
+        require(shutil.disk_usage(ROOT).free >= 20 * GIB, 'Insufficient post-swap disk')
+        measured['freeDiskGiB'] = round(shutil.disk_usage(ROOT).free / GIB, 3)
+        self.measured = measured
+
+    def prepare(self):
+        self.stage = 'verified-official-source-and-private-configuration'
+        with urllib.request.urlopen(self.lock['url'], timeout=90) as response:
+            archive = response.read(10_000_001)
+        require(len(archive) <= 10_000_000, 'Archive download too large')
+        safe_archive(archive, self.private, self.lock['sha256'])
+        self.stack = self.private / ('self-hosted-' + self.lock['commit'])
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0)); self.port = sock.getsockname()[1]
+        self.base = f'https://localhost:{self.port}'
+        self.cert, self.key = self.private / 'server.pem', self.private / 'server.key'
+        self.command(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '1',
+                      '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
+                      '-keyout', self.key, '-out', self.cert])
+        self.key.chmod(0o600)
+        nss = Path(self.env['HOME']) / '.pki/nssdb'; nss.mkdir(parents=True, mode=0o700)
+        self.command(['certutil', '-N', '-d', 'sql:' + str(nss), '--empty-password'])
+        self.command(['certutil', '-A', '-d', 'sql:' + str(nss), '-n', 'owned-sentry-lab', '-t', 'C,,', '-i', self.cert])
+        self.env['NODE_EXTRA_CA_CERTS'] = str(self.cert)
+        text = (self.stack / '.env').read_text()
+        changes = {'COMPOSE_PROJECT_NAME': self.project, 'COMPOSE_PROFILES': 'errors-only',
+                   'SENTRY_EVENT_RETENTION_DAYS': '1', 'SENTRY_BIND': f'127.0.0.1:{self.port}',
+                   'LAUNCHPAD_RPC_SHARED_SECRET': secrets.token_hex(32), 'SENTRY_SYSTEM_SECRET_KEY': secrets.token_hex(48),
+                   'SENTRY_TASKWORKER_CONCURRENCY': '2', 'REPORT_SELF_HOSTED_ISSUES': '0'}
+        for name, value in changes.items():
+            text = re.sub(r'^' + name + r'=.*$', name + '=' + value, text, flags=re.M) if re.search(r'^' + name + '=', text, re.M) else text + '\n' + name + '=' + value + '\n'
+        (self.stack / '.env').write_text(text); (self.stack / '.env').chmod(0o600)
+        access, secret = secrets.token_hex(16), secrets.token_hex(32)
+        for relative in ('sentry/config.example.yml', 'sentry/sentry.conf.example.py', 'install/bootstrap-s3-nodestore.sh', 'install/bootstrap-s3-profiles.sh'):
+            private_source = self.stack / relative
+            value = private_source.read_text()
+            value = value.replace('access_key: "sentry"', 'access_key: "' + access + '"').replace('secret_key: "sentry"', 'secret_key: "' + secret + '"')
+            value = value.replace('"aws_access_key_id": "sentry"', '"aws_access_key_id": "' + access + '"').replace('"aws_secret_access_key": "sentry"', '"aws_secret_access_key": "' + secret + '"')
+            value = value.replace('--access_key=sentry', '--access_key=' + access).replace('--secret_key=sentry', '--secret_key=' + secret)
+            private_source.write_text(value)
+        config = self.stack / 'sentry/config.yml'
+        source = (self.stack / 'sentry/config.example.yml').read_text()
+        source = re.sub(r'^system.secret-key:.*$', 'system.secret-key: ' + json.dumps(changes['SENTRY_SYSTEM_SECRET_KEY']), source, flags=re.M)
+        config.write_text(source + '\nmail.backend: dummy\nsystem.url-prefix: ' + self.base + '\n')
+        server = self.stack / 'sentry/sentry.conf.py'
+        server.write_text((self.stack / 'sentry/sentry.conf.example.py').read_text() + '\nSENTRY_BEACON = False\nSENTRY_AIR_GAP = True\nSENTRY_SDK_CONFIG = {"dsn": None}\nSECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")\nSESSION_COOKIE_SECURE = True\nCSRF_COOKIE_SECURE = True\nCSRF_TRUSTED_ORIGINS = [' + repr(self.base) + ']\n')
+        nginx = self.stack / 'nginx.conf'
+        text = nginx.read_text(); require(text.count('listen 80;') == 1, 'Unexpected upstream Nginx configuration')
+        text = text.replace('listen 80;', 'listen 80;\n        listen 443 ssl;\n        ssl_certificate /etc/sentry-lab/server.pem;\n        ssl_certificate_key /etc/sentry-lab/server.key;\n        ssl_protocols TLSv1.2 TLSv1.3;')
+        nginx.write_text(text.replace('access_log /var/log/nginx/access.log main;', 'access_log off;'))
+        compose_path = self.stack / 'docker-compose.yml'; compose = yaml.safe_load(compose_path.read_text())
+        for service in compose['services'].values():
+            for name in ('AWS_ACCESS_KEY_ID', 'AWS_ACCESS_KEY'):
+                if name in service.get('environment', {}): service['environment'][name] = access
+            for name in ('AWS_SECRET_ACCESS_KEY', 'AWS_SECRET_KEY'):
+                if name in service.get('environment', {}): service['environment'][name] = secret
+        compose['services']['nginx']['ports'] = [f'127.0.0.1:{self.port}:443']
+        compose['services']['nginx']['volumes'] += [str(self.cert) + ':/etc/sentry-lab/server.pem:ro', str(self.key) + ':/etc/sentry-lab/server.key:ro']
+        for volume in compose.get('volumes', {}).values():
+            if not volume.get('external'):
+                volume.setdefault('labels', {})[OWNER_LABEL] = self.owner
+        compose_path.write_text(yaml.safe_dump(compose, sort_keys=False))
+        resolved = json.loads(self.dc('config', '--format', 'json').stdout)
+        for service in resolved['services'].values():
+            for binding in service.get('ports', []): require(binding['host_ip'] == '127.0.0.1', 'Only loopback publication allowed')
+        self.volumes = {value['name'] for value in resolved.get('volumes', {}).values()}
+        require(EXTERNAL_VOLUMES <= self.volumes, 'Unexpected external volume contract')
+        # Upstream installer hardcodes these names. Claim them explicitly on the
+        # fresh runner before executing upstream code; deletion requires this label.
+        for volume in sorted(EXTERNAL_VOLUMES):
+            require(not self.command(['docker', 'volume', 'ls', '-q', '--filter', 'name=^' + volume + '$']).stdout.strip(), 'External volume already exists')
+            self.command(['docker', 'volume', 'create', '--label', OWNER_LABEL + '=' + self.owner, volume])
+            created = json.loads(self.command(['docker', 'volume', 'inspect', volume]).stdout)[0]
+            require(created.get('Name') == volume and (created.get('Labels') or {}).get(OWNER_LABEL) == self.owner, 'Created volume ownership not verified')
+
+    def verify_inventory(self):
+        """Detect undeclared upstream leftovers without ever deleting foreigners."""
+        ids = self.command(['docker', 'ps', '-aq']).stdout.decode().split()
+        if ids:
+            entries = json.loads(self.command(['docker', 'inspect', *ids]).stdout)
+            require(all((entry.get('Config', {}).get('Labels') or {}).get('com.docker.compose.project') == self.project for entry in entries), 'Unexpected unowned container created')
+        names = self.command(['docker', 'volume', 'ls', '-q']).stdout.decode().split()
+        if names:
+            entries = json.loads(self.command(['docker', 'volume', 'inspect', *names]).stdout)
+            require(all(entry.get('Name') in self.volumes and (entry.get('Labels') or {}).get(OWNER_LABEL) == self.owner for entry in entries), 'Unexpected unowned volume created')
+
+    def execute(self, capture):
+        self.stage = 'official-errors-only-installation'
+        self.command(['bash', 'install.sh', '--skip-user-creation', '--no-report-self-hosted-issues', '--apply-automatic-config-updates'], cwd=self.stack, timeout=3600)
+        self.stage = 'start-errors-only-services'
+        self.dc('up', '-d', '--wait', '--wait-timeout', '900', timeout=1000)
+        self.verify_inventory()
+        self.stage = 'verify-effective-runtime-privacy'
+        script = 'assert settings.SENTRY_BEACON is False; assert settings.SENTRY_AIR_GAP is True; assert not settings.SENTRY_SDK_CONFIG.get("dsn"); print("RUNTIME_PRIVACY_VERIFIED")'
+        effective = self.dc('exec', '-T', 'web', 'sentry', 'exec', '-c', script)
+        require(b'RUNTIME_PRIVACY_VERIFIED' in effective.stdout, 'Effective runtime monitoring/beacon configuration not verified')
+        # Verify the installer environment actually consumed the opt-out.
+        require(self.env['REPORT_SELF_HOSTED_ISSUES'] == '0', 'Installer reporting opt-out missing')
+        bindings = json.loads(self.dc('config', '--format', 'json').stdout)
+        require(all(binding.get('host_ip') == '127.0.0.1' for service in bindings['services'].values() for binding in service.get('ports', [])), 'Effective publication not loopback-only')
+        self.stage = 'private-user-and-real-sdk-browser-triage'
+        email = 'lab-' + secrets.token_hex(6) + '@example.invalid'; password = secrets.token_urlsafe(32)
+        # Official Click command prompts are fed through stdin. No password in argv.
+        self.dc('run', '--rm', '-T', 'web', 'createuser', '--superuser', data=(email + '\n' + password + '\n' + password + '\n').encode(), timeout=180)
+        credential_file = self.private / 'browser-input.json'
+        credential_file.write_text(json.dumps({'base': self.base, 'email': email, 'password': password, 'runtime': str(self.private), 'owner': self.owner}))
+        credential_file.chmod(0o600)
+        self.command(['node', 'tools/sentry/capture.cjs', credential_file, capture], timeout=600)
+        proof = json.loads((self.private / 'proof.json').read_text())
+        require(set(proof) == {'syntheticEventIngested', 'privacyCanaryAbsent', 'issueSeenInUI', 'statusMutationVerified'} and all(x is True for x in proof.values()), 'Actual ingestion/privacy/UI assertions incomplete')
+        return {'installMonitoringDisabled': True, 'beaconDisabled': True, 'loopbackOnly': True, **proof}
+
+    def cleanup_browsers(self, proc=None):
+        """Verify live group members, including an orphaned browser's children."""
+        proc = Path('/proc') if proc is None else proc
+        marker = ('--class=portfolio-' + self.owner).encode()
+        groups = set()
+        def state(pid):
+            try:
+                fields = (proc / str(pid) / 'stat').read_text().rpartition(')')[2].split()
+                return fields[0], int(fields[2]), fields[19]
+            except (FileNotFoundError, ProcessLookupError, PermissionError): return None
+        def owned(pid, profile=False):
+            try:
+                directory = proc / str(pid)
+                if directory.stat().st_uid != os.getuid(): return False
+                args = (directory / 'cmdline').read_bytes().split(b'\0')
+                prefix = ('--user-data-dir=' + str(self.private / 'tmp') + '/').encode()
+                return any(arg.startswith(prefix) for arg in args) if profile else marker in args
+            except (FileNotFoundError, ProcessLookupError, PermissionError): return False
+        def pids():
+            return [int(path.name) for path in proc.iterdir() if path.name.isdecimal()]
+        def members(group):
+            return [pid for pid in pids() if (item := state(pid)) and item[0] != 'Z' and item[1] == group]
+        identity_path = self.private / 'browser-process.json'
+        if identity_path.exists():
+            identity = json.loads(identity_path.read_text())
+            require(set(identity) == {'pid', 'starttime', 'owner'} and identity['owner'] == self.owner, 'Unowned browser identity')
+            pid = identity['pid']; require(type(pid) is int and pid > 1, 'Invalid browser PID')
+            current = state(pid)
+            if current and current[0] != 'Z':
+                require(current[2] == identity['starttime'] and current[1] == pid and owned(pid), 'Browser identity mismatch')
+            groups.add(pid)
+        # Covers launch interruption before the private identity was written.
+        for pid in pids():
+            current = state(pid)
+            if current and current[0] != 'Z' and current[1] == pid and owned(pid): groups.add(pid)
+        for group in groups:
+            present = members(group)
+            if not present: continue
+            require(any(owned(pid) or owned(pid, profile=True) for pid in present), 'Unverified browser group')
+            try: os.killpg(group, signal.SIGTERM)
+            except ProcessLookupError: pass
+            deadline = time.monotonic() + 10
+            while members(group) and time.monotonic() < deadline: time.sleep(.1)
+            if members(group):
+                require(any(owned(pid) or owned(pid, profile=True) for pid in members(group)), 'Unverified browser group')
+                try: os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError: pass
+                deadline = time.monotonic() + 5
+                while members(group) and time.monotonic() < deadline: time.sleep(.1)
+            if members(group): return False
+        return True
+
+    def cleanup(self):
+        try: return self._cleanup()
+        except BaseException:
+            # Keep trying private cleanup even if unexpected Docker metadata or
+            # process inspection fails. Never unlink an active swap file.
+            try:
+                if self.swap and self.swap.exists() and str(self.swap) in Path('/proc/swaps').read_text():
+                    subprocess.run(['sudo', 'swapoff', str(self.swap)], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
+            finally:
+                try: self.log.close()
+                finally:
+                    active = self.swap and str(self.swap) in Path('/proc/swaps').read_text()
+                    if not active: shutil.rmtree(self.private, ignore_errors=True)
+                    else:
+                        for child in self.private.iterdir():
+                            if child == self.swap: continue
+                            if child.is_dir() and not child.is_symlink(): shutil.rmtree(child, ignore_errors=True)
+                            else: child.unlink(missing_ok=True)
+            raise
+
+    def _cleanup(self):
+        self.stage = 'exact-owned-cleanup'; failures = []
+        def attempt(label, operation):
+            try: return operation()
+            except Exception: failures.append(label); return None
+        browsers_absent = attempt('owned-browser-cleanup', self.cleanup_browsers) is True
+        selector = 'label=com.docker.compose.project=' + self.project
+        if self.owns_daemon:
+            if self.stack: attempt('compose-down', lambda: self.dc('down', '--volumes', '--remove-orphans', timeout=240))
+            # Scope every container deletion to the exact unique Compose project.
+            result = attempt('container-inventory', lambda: self.command(['docker', 'ps', '-aq', '--filter', selector]))
+            if result and result.stdout.strip(): attempt('owned-container-remove', lambda: self.command(['docker', 'rm', '-f', *result.stdout.decode().split()], timeout=120))
+            for volume in sorted(self.volumes):
+                present = attempt('volume-probe', lambda volume=volume: self.command(['docker', 'volume', 'inspect', volume], check=False))
+                if present and present.returncode == 0:
+                    metadata = attempt('volume-metadata', lambda: json.loads(present.stdout)[0])
+                    labels = (metadata.get('Labels') or {}) if isinstance(metadata, dict) else {}
+                    if labels.get(OWNER_LABEL) == self.owner:
+                        attempt('owned-volume-remove', lambda volume=volume: self.command(['docker', 'volume', 'rm', volume]))
+                    else: failures.append('volume-owner-mismatch')
+            # Compose down may leave its exact network after a failed startup.
+            net = attempt('network-inventory', lambda: self.command(['docker', 'network', 'ls', '-q', '--filter', selector]))
+            if net and net.stdout.strip(): attempt('owned-network-remove', lambda: self.command(['docker', 'network', 'rm', *net.stdout.decode().split()]))
+        containers = attempt('container-absence', lambda: self.command(['docker', 'ps', '-aq'])) if self.owns_daemon else None
+        owned_volumes = attempt('volume-absence', lambda: self.command(['docker', 'volume', 'ls', '-q'])) if self.owns_daemon else None
+        networks = attempt('network-absence', lambda: self.command(['docker', 'network', 'ls', '-q', '--filter', selector])) if self.owns_daemon else None
+        swap_absent = True
+        if self.swap and self.swap.exists():
+            active = str(self.swap) in Path('/proc/swaps').read_text()
+            if active: attempt('swapoff', lambda: self.command(['sudo', 'swapoff', self.swap], timeout=120))
+            swap_absent = str(self.swap) not in Path('/proc/swaps').read_text()
+        attempt('private-log-close', self.log.close)
+        if swap_absent: attempt('private-files', lambda: shutil.rmtree(self.private))
+        else: failures.append('active-owned-swap')
+        result = {'containersAbsent': self.owns_daemon and containers is not None and not containers.stdout.strip(),
+                  'volumesAbsent': self.owns_daemon and owned_volumes is not None and not owned_volumes.stdout.strip(),
+                  'networkAbsent': self.owns_daemon and networks is not None and not networks.stdout.strip(),
+                  'privateRuntimeRemoved': not self.private.exists(), 'ownedBrowsersAbsent': browsers_absent, 'ownedSwapAbsent': swap_absent}
+        if failures: raise RuntimeError('Owned cleanup not verified: ' + ','.join(sorted(set(failures))))
+        return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__); parser.add_argument('--output', type=Path, default=ROOT / 'build/sentry-evidence'); args = parser.parse_args()
+    require(not subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT), 'Use a clean committed source tree')
+    sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    lab = Rehearsal(); capture = Path(tempfile.mkdtemp(prefix='private-sentry-captures-', dir=ROOT / 'build')); capture.chmod(0o700)
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(RuntimeError('Interrupted')))
+    signal.signal(signal.SIGINT, lambda *_: (_ for _ in ()).throw(RuntimeError('Interrupted')))
+    succeeded = False
+    try:
+        lab.preflight(); lab.prepare(); checks = lab.execute(capture); succeeded = True
+    except Exception as error:
+        print('SENTRY_FAILED_STAGE ' + lab.stage + ' ' + type(error).__name__, file=sys.stderr, flush=True)
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try: cleanup = lab.cleanup()
+        except BaseException:
+            shutil.rmtree(capture, ignore_errors=True)
+            raise
+        finally:
+            if not succeeded: shutil.rmtree(capture, ignore_errors=True)
+    try:
+        require(all(cleanup.values()), 'Cleanup must pass before publication')
+        sys.path.insert(0, str(ROOT / 'tools/security')); from artifacts import publish_artifacts
+        report = {'schemaVersion': 1, 'profile': 'sentry', 'scope': 'synthetic self-hosted error-triage lab; not production capacity or availability',
+                  'sourceRevision': sha, 'upstreamVersion': lab.lock['version'], 'upstreamCommit': lab.lock['commit'],
+                  'archiveSha256': lab.lock['sha256'], 'measuredAt': dt.datetime.now(dt.timezone.utc).isoformat(),
+                  'resources': lab.measured, 'checks': checks, 'cleanup': cleanup}
+        publish_artifacts('sentry', capture, args.output, report)
+    finally: shutil.rmtree(capture)
+
+
+if __name__ == '__main__':
+    try: main()
+    except Exception as error:
+        print('SENTRY_BLOCKED_OR_FAILED ' + type(error).__name__ + '; no evidence published; diagnostics are private.', file=sys.stderr); sys.exit(1)

@@ -1,0 +1,156 @@
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('sentry_runner', ROOT / 'tools/sentry/run.py')
+runner = importlib.util.module_from_spec(spec); spec.loader.exec_module(runner)
+
+
+class SentryBoundary(unittest.TestCase):
+    def test_exact_unit_disk_and_swap_gate(self):
+        flags = {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave', 'sse4_1', 'sse4_2', 'popcnt', 'cx16', 'lahf_lm', 'abm'}
+        measured = {'cpuCount': 4, 'memAvailableMiB': 9000}
+        memory = {'MemTotal': 14000 * 1024, 'SwapTotal': 0}
+        self.assertEqual(runner.resource_gate(measured, memory, flags, 36 * runner.GIB), 16 * runner.GIB)
+        with self.assertRaises(RuntimeError): runner.resource_gate(measured, memory, flags, 36 * runner.GIB - 1)
+        with self.assertRaises(RuntimeError): runner.resource_gate(measured, memory, flags - {'avx2'}, 40 * runner.GIB)
+        with self.assertRaises(RuntimeError): runner.resource_gate({'cpuCount': 4, 'memAvailableMiB': 8023}, memory, flags, 40 * runner.GIB)
+
+    def test_archive_rejects_mismatch_and_path_escape(self):
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode='w:gz') as archive:
+            member = tarfile.TarInfo('../outside'); member.size = 1; archive.addfile(member, io.BytesIO(b'x'))
+        data = raw.getvalue()
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(RuntimeError): runner.safe_archive(data, directory, '0' * 64)
+            with self.assertRaises(tarfile.FilterError): runner.safe_archive(data, directory, hashlib.sha256(data).hexdigest())
+
+    def test_sdk_event_allowlist_removes_canaries(self):
+        program = """
+const clean=require('./tools/sentry/privacy.cjs');
+const result=clean({event_id:'a'.repeat(32),timestamp:100,request:{url:'private-canary'},user:{email:'private-canary'},extra:{token:'private-canary'},exception:{values:[{type:'private-canary',value:'private-canary',stacktrace:{frames:[{filename:'private-canary',abs_path:'private-canary',function:'private-canary',lineno:2,vars:{secret:'private-canary'}}]}}]}});
+if(JSON.stringify(result).includes('private-canary'))throw Error('private event field retained');
+console.log(JSON.stringify(result));
+"""
+        result = subprocess.run(['node', '-e', program], cwd=ROOT, capture_output=True, check=True)
+        event = json.loads(result.stdout)
+        self.assertEqual(event['exception']['values'][0]['type'], 'SyntheticDependencyError')
+        self.assertEqual(event['exception']['values'][0]['stacktrace']['frames'][0]['filename'], 'synthetic-worker.cjs')
+
+    def test_browser_sdk_failure_still_closes_browser_server(self):
+        # Execute capture entry-point against API-shaped fakes, not Chromium.
+        # This also catches accidental shadowing of process.argv before launch.
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 'config.json'
+            config.write_text(json.dumps({'base': 'https://localhost:12345', 'owner': 'sentry-' + 'a' * 32, 'runtime': directory}))
+            marker = Path(directory) / 'server-closed'
+            program = r"""
+const fs=require('node:fs'),Module=require('node:module');
+const original=Module._load;
+const config=process.argv[1],marker=process.argv[2];
+Module._load=function(name,...args){
+ if(name==='@sentry/node')return {close:async()=>{throw Error('SDK close failure')}};
+ if(name==='playwright')return {chromium:{launchServer:async()=>({process:()=>process,wsEndpoint:()=>'',close:async()=>fs.writeFileSync(marker,'closed'),kill:async()=>{throw Error('unexpected kill')}}),connect:async()=>({newContext:async()=>{throw Error('fixture context failure')},close:async()=>{}})}};
+ return original.call(this,name,...args);
+};
+process.argv=['node','capture.cjs',config,'.'];
+require('./tools/sentry/capture.cjs');
+"""
+            result = subprocess.run(['node', '-e', program, str(config), str(marker)], cwd=ROOT, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(marker.read_text(), 'closed')
+            self.assertNotIn(b'fixture context failure', result.stderr)
+
+    def test_bad_docker_metadata_does_not_skip_private_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lab = runner.Rehearsal.__new__(runner.Rehearsal)
+            lab.private = Path(directory) / 'private'; lab.private.mkdir()
+            (lab.private / 'secret').write_text('private fixture')
+            lab.owner = 'sentry-' + 'b' * 32; lab.project = 'incident-fixture'
+            lab.stack = None; lab.swap = None; lab.owns_daemon = True
+            lab.volumes = {'owned-fixture'}; lab.env = {}; lab.log = mock.Mock()
+            lab.cleanup_browsers = lambda: True
+            calls = []
+            def command(args, **kwargs):
+                calls.append(args)
+                data = b'not-json' if args[:3] == ['docker', 'volume', 'inspect'] else b''
+                return subprocess.CompletedProcess(args, 0, data, b'')
+            lab.command = command
+            with self.assertRaises(RuntimeError): lab.cleanup()
+            self.assertFalse(lab.private.exists())
+            for call in calls:
+                if call[:3] == ['docker', 'ps', '-aq'] and '--filter' in call:
+                    self.assertIn('label=com.docker.compose.project=incident-fixture', call)
+            self.assertIn(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=incident-fixture'], calls)
+            self.assertFalse(any(call[:3] == ['docker', 'volume', 'rm'] for call in calls))
+
+    def test_unexpected_cleanup_failure_still_disables_owned_swap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lab = runner.Rehearsal.__new__(runner.Rehearsal)
+            lab.private = Path(directory) / 'private'; lab.private.mkdir()
+            lab.swap = lab.private / 'owned.swap'; lab.swap.touch()
+            (lab.private / 'secret').write_text('private fixture')
+            lab.log = mock.Mock(); lab.env = {}
+            lab._cleanup = mock.Mock(side_effect=RuntimeError('unexpected inventory failure'))
+            active = [True]
+            original = Path.read_text
+            def read(path, *args, **kwargs):
+                return str(lab.swap) if str(path) == '/proc/swaps' and active[0] else ('' if str(path) == '/proc/swaps' else original(path, *args, **kwargs))
+            def swapoff(args, **kwargs):
+                self.assertEqual(args, ['sudo', 'swapoff', str(lab.swap)])
+                active[0] = False
+            with mock.patch.object(Path, 'read_text', read), mock.patch.object(runner.subprocess, 'run', side_effect=swapoff):
+                with self.assertRaises(RuntimeError): lab.cleanup()
+            self.assertFalse(active[0]); self.assertFalse(lab.private.exists())
+
+    def test_browser_orphan_children_and_zombies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); proc = root / 'proc'; proc.mkdir()
+            lab = runner.Rehearsal.__new__(runner.Rehearsal)
+            lab.private = root / 'private'; lab.private.mkdir(); lab.owner = 'sentry-' + 'c' * 32
+            (lab.private / 'browser-process.json').write_text(json.dumps({'pid': 500001, 'starttime': '123', 'owner': lab.owner}))
+            child = proc / '500002'; child.mkdir()
+            def stat(state): return '500002 (chrome child) ' + ' '.join([state, '1', '500001'] + ['0'] * 16 + ['124'])
+            (child / 'stat').write_text(stat('S'))
+            (child / 'cmdline').write_bytes(b'chrome\0--user-data-dir=' + str(lab.private / 'tmp' / 'owned-profile').encode() + b'\0')
+            calls = []
+            def terminate(group, sig):
+                calls.append((group, sig)); (child / 'stat').write_text(stat('Z'))
+            with mock.patch.object(runner.os, 'killpg', side_effect=terminate):
+                self.assertTrue(lab.cleanup_browsers(proc))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0], 500001)
+                # A dead leader and zombie-only child group are already absent.
+                self.assertTrue(lab.cleanup_browsers(proc)); self.assertEqual(len(calls), 1)
+
+    def test_browser_launch_gap_marker_fallback_rejects_foreign_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); proc = root / 'proc'; proc.mkdir()
+            lab = runner.Rehearsal.__new__(runner.Rehearsal)
+            lab.private = root / 'private'; lab.private.mkdir(); lab.owner = 'sentry-' + 'd' * 32
+            child = proc / '500003'; child.mkdir()
+            (child / 'stat').write_text('500003 (chrome) ' + ' '.join(['S', '1', '500003'] + ['0'] * 16 + ['125']))
+            (child / 'cmdline').write_bytes(b'chrome\0--class=portfolio-' + lab.owner.encode() + b'\0')
+            def terminate(group, sig): (child / 'stat').unlink()
+            with mock.patch.object(runner.os, 'killpg', side_effect=terminate) as kill:
+                self.assertTrue(lab.cleanup_browsers(proc)); kill.assert_called_once()
+            # A stale record must not authorize killing a foreign reused PGID.
+            (lab.private / 'browser-process.json').write_text(json.dumps({'pid': 500004, 'starttime': '123', 'owner': lab.owner}))
+            foreign = proc / '500005'; foreign.mkdir()
+            (foreign / 'stat').write_text('500005 (chrome) ' + ' '.join(['S', '1', '500004'] + ['0'] * 16 + ['126']))
+            (foreign / 'cmdline').write_bytes(b'chrome\0--user-data-dir=/foreign/profile\0')
+            with mock.patch.object(runner.os, 'killpg') as kill:
+                with self.assertRaises(RuntimeError): lab.cleanup_browsers(proc)
+                kill.assert_not_called()
+
+
+if __name__ == '__main__': unittest.main()
