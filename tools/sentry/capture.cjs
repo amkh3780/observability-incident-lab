@@ -85,12 +85,15 @@ async function emitSyntheticErrors(dsn, canary, base) {
     const response = await page.goto(config.base + '/auth/login/', {waitUntil: 'domcontentloaded', timeout: 60000});
     navigationStatus = response?.status() ?? -1;
     assert.ok(navigationStatus >= 200 && navigationStatus < 400);
+    // AuthV2 also renders an SSO form. Authenticate through the password
+    // form rather than the page's first (potentially disabled SSO) submit.
+    const loginForm = page.locator('form').filter({has: page.locator('input[name="password"]')});
     enter('login-email');
-    await page.locator('input[name="email"], input[name="username"]').fill(config.email);
+    await loginForm.locator('input[name="email"], input[name="username"]').fill(config.email);
     enter('login-password');
-    await page.locator('input[name="password"]').fill(config.password);
+    await loginForm.locator('input[name="password"]').fill(config.password);
     enter('login-submit');
-    await page.locator('button[type="submit"], input[type="submit"]').first().click();
+    await loginForm.locator('button[type="submit"], input[type="submit"]').click();
     enter('login-redirect');
     await page.waitForURL(url => !url.pathname.includes('/auth/login'), {timeout: 60000});
     async function api(route, method = 'GET', body) {
