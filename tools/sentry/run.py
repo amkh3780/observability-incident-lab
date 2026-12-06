@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import secrets
 import shutil
 import signal
@@ -26,6 +27,23 @@ ROOT = Path(__file__).resolve().parents[2]
 GIB = 1024 ** 3
 BROWSER_STAGES = {'configuration', 'launch', 'identity', 'context', 'tls-login', 'fixture-setup', 'sdk-ingestion', 'grouping', 'backend-privacy', 'issues-screenshot', 'status-mutation', 'detail-screenshot', 'proof', 'cleanup'}
 OWNER_LABEL = 'io.incident-lab.owner'
+# Exact service names from the checksum-verified official 26.11.0 Compose.
+KNOWN_SERVICES = frozenset('''
+attachments-consumer clickhouse events-consumer ingest-feedback-events ingest-monitors
+ingest-occurrences kafka launchpad-taskworker memcached metrics-consumer
+monitors-clock-tasks monitors-clock-tick nginx pgbouncer post-process-forwarder-errors
+post-process-forwarder-issue-platform post-process-forwarder-transactions postgres
+process-spans redis relay seaweedfs sentry-cleanup smtp snuba-api snuba-eap-items-consumer
+snuba-errors-consumer snuba-group-attributes-consumer snuba-issue-occurrence-consumer
+snuba-metrics-consumer snuba-outcomes-accepted-consumer snuba-outcomes-billing-consumer
+snuba-outcomes-consumer snuba-profiling-functions-consumer
+snuba-profiling-profile-chunks-consumer snuba-profiling-profiles-consumer snuba-replacer
+snuba-replays-consumer snuba-subscription-consumer-eap-items
+snuba-subscription-consumer-events snuba-subscription-consumer-metrics
+snuba-subscription-consumer-transactions snuba-transactions-consumer symbolicator
+symbolicator-cleanup taskbroker taskscheduler taskworker transactions-consumer
+uptime-checker uptime-results vroom web
+'''.split())
 EXTERNAL_VOLUMES = {'sentry-clickhouse', 'sentry-data', 'sentry-kafka', 'sentry-postgres', 'sentry-redis', 'sentry-seaweedfs'}
 
 
@@ -75,6 +93,8 @@ def configure_compose(compose, owner, access, secret):
     require(isinstance(compose, dict) and isinstance(compose.get('services'), dict), 'Unexpected Compose services shape')
     for service in compose['services'].values():
         require(isinstance(service, dict), 'Unexpected Compose service shape')
+        service['labels'] = compose_key_values(service.get('labels'), 'service labels')
+        service['labels'][OWNER_LABEL] = owner
         if 'environment' not in service: continue
         environment = compose_key_values(service['environment'], 'environment')
         for name in ('AWS_ACCESS_KEY_ID', 'AWS_ACCESS_KEY'):
@@ -92,6 +112,55 @@ def configure_compose(compose, owner, access, secret):
             declaration['labels'] = compose_key_values(declaration.get('labels'), 'volume labels')
             declaration['labels'][OWNER_LABEL] = owner
     return compose
+
+
+def apply_nginx_override(compose, override):
+    """One reviewed official-image patch; all other upstream images stay intact."""
+    require(override.get('schemaVersion') == 1 and override.get('service') == 'nginx', 'Unexpected image override scope')
+    require(override.get('upstreamImage') == 'nginx:1.31.8-alpine' and compose['services']['nginx']['image'] == override['upstreamImage'], 'Unexpected upstream Nginx image')
+    image, digest = override.get('image'), override.get('indexDigest')
+    require(isinstance(image, str) and re.fullmatch(r'nginx:1\.31\.10-alpine@sha256:[0-9a-f]{64}', image), 'Override must use the reviewed official Nginx image')
+    require(isinstance(digest, str) and image.endswith('@' + digest) and override.get('configUser') == 'root', 'Override verification metadata mismatch')
+    compose['services']['nginx']['image'] = image
+
+
+def safe_container_status(entry, project, owner):
+    """Reject foreign ownership before diagnostics or any container-log read."""
+    labels = entry.get('Config', {}).get('Labels') or {}
+    require(labels.get('com.docker.compose.project') == project and labels.get(OWNER_LABEL) == owner, 'Foreign container diagnostic forbidden')
+    service = labels.get('com.docker.compose.service')
+    require(service in KNOWN_SERVICES, 'Unexpected diagnostic service')
+    state = entry.get('State') or {}
+    status = state.get('Status', 'unknown')
+    health = (state.get('Health') or {}).get('Status', 'none')
+    require(status in {'created', 'running', 'paused', 'restarting', 'removing', 'exited', 'dead', 'unknown'}, 'Unexpected container state')
+    require(health in {'none', 'healthy', 'unhealthy', 'starting'}, 'Unexpected container health')
+    code, oom = state.get('ExitCode', 0), state.get('OOMKilled', False)
+    require(type(code) is int and 0 <= code <= 255 and type(oom) is bool, 'Unexpected container exit metadata')
+    result = {'service': service, 'state': status, 'health': health, 'exitCode': code, 'oomKilled': oom}
+    if service == 'nginx':
+        user = entry.get('Config', {}).get('User', '')
+        result['imageUser'] = 'root-default' if user == '' else ('root-explicit' if user in ('0', 'root', '0:0', 'root:root') else 'nonroot-or-unknown')
+    return result
+
+
+def classify_private_logs(raw):
+    """Map at most 64 KiB of private log tail to fixed, nonverbatim categories."""
+    value = raw[:65536].decode('utf-8', errors='replace').lower()
+    rules = {
+        'tls-key-permission': r'(?:cannot load certificate|private.key|bio_new_file)[^\n]{0,300}permission denied',
+        'permission-denied': r'permission denied|operation not permitted',
+        'tls-configuration': r'ssl_ctx_use|pem_read_bio|no start line|cannot load certificate',
+        'authentication-rejected': r'password authentication failed|access denied for user|invalidaccesskeyid|signaturedoesnotmatch|invalidaccesskey',
+        'connection-refused': r'connection refused|could not connect to server',
+        'dns-failure': r'name or service not known|temporary failure in name resolution|host not found|could not resolve',
+        'configuration-rejected': r'improperlyconfigured|invalid configuration|configuration file[^\n]{0,200}failed|unknown directive|duplicate directive',
+        'dependency-unhealthy': r'dependency failed|unhealthy',
+        'memory-exhausted': r'out of memory|oomkill|cannot allocate memory',
+        'image-unavailable': r'manifest unknown|pull access denied|toomanyrequests|failed to resolve reference',
+        'storage-exhausted': r'no space left on device|disk quota exceeded',
+    }
+    return sorted(name for name, pattern in rules.items() if re.search(pattern, value)) or ['no-recognized-error']
 
 
 def browser_identity(pid):
@@ -239,6 +308,7 @@ class Rehearsal:
         self.preparation_stage('compose-normalization')
         compose_path = self.stack / 'docker-compose.yml'; compose = yaml.safe_load(compose_path.read_text())
         configure_compose(compose, self.owner, access, secret)
+        apply_nginx_override(compose, json.loads((ROOT / 'profiles/sentry/image-overrides.lock.json').read_text()))
         compose['services']['nginx']['ports'] = [f'127.0.0.1:{self.port}:443']
         compose['services']['nginx']['volumes'] += [str(self.cert) + ':/etc/sentry-lab/server.pem:ro', str(self.key) + ':/etc/sentry-lab/server.key:ro']
         compose_path.write_text(yaml.safe_dump(compose, sort_keys=False))
@@ -268,13 +338,57 @@ class Rehearsal:
             entries = json.loads(self.command(['docker', 'volume', 'inspect', *names]).stdout)
             require(all(entry.get('Name') in self.volumes and (entry.get('Labels') or {}).get(OWNER_LABEL) == self.owner for entry in entries), 'Unexpected unowned volume created')
 
+    def private_container_log_tail(self, identifier):
+        # Limit the *CLI child's* output file to 64 KiB, not only the number of
+        # lines; one malicious/verbose log line cannot consume unbounded memory.
+        def limit_output(): resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
+        with tempfile.TemporaryFile(dir=self.private) as output:
+            process = subprocess.Popen(['docker', 'logs', '--tail', '80', '--since', '5m', identifier],
+                env=self.env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=limit_output)
+            try: process.wait(timeout=20)
+            except BaseException:
+                try: os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                process.wait(timeout=5)
+                raise
+            output.seek(0)
+            return output.read(65536)
+
+    def startup_diagnostics(self):
+        """Failure-only, project-and-owner scoped inspection; no raw output."""
+        try:
+            selector = ['--filter', 'label=com.docker.compose.project=' + self.project, '--filter', 'label=' + OWNER_LABEL + '=' + self.owner]
+            ids = self.command(['docker', 'ps', '-aq', *selector], timeout=20).stdout.decode().split()
+            require(len(ids) <= 80 and all(re.fullmatch(r'[0-9a-f]{12,64}', item) for item in ids), 'Unexpected diagnostic inventory')
+            if not ids:
+                print('SENTRY_STARTUP_DIAGNOSTIC no-owned-containers', flush=True); return
+            entries = json.loads(self.command(['docker', 'inspect', *ids], timeout=30).stdout)
+            require(isinstance(entries, list) and len(entries) == len(ids), 'Unexpected diagnostic inspection')
+            # Validate the whole response first, so a foreign entry never causes logs to be queried.
+            statuses = [safe_container_status(entry, self.project, self.owner) for entry in entries]
+            for entry, result in zip(entries, statuses):
+                identifier = entry.get('Id')
+                require(isinstance(identifier, str) and re.fullmatch(r'[0-9a-f]{64}', identifier) and any(identifier.startswith(item) for item in ids), 'Unexpected diagnostic identity')
+                result['categories'] = ['not-read']
+                if result['state'] != 'running' or result['health'] not in {'none', 'healthy'}:
+                    result['categories'] = classify_private_logs(self.private_container_log_tail(identifier))
+                print('SENTRY_STARTUP_DIAGNOSTIC ' + json.dumps(result, sort_keys=True), flush=True)
+        except Exception:
+            print('SENTRY_STARTUP_DIAGNOSTIC inspection-rejected', flush=True)
+
     def execute(self, capture):
         self.stage = 'official-errors-only-installation'
+        print('SENTRY_STAGE ' + self.stage, flush=True)
         self.command(['bash', 'install.sh', '--skip-user-creation', '--no-report-self-hosted-issues', '--apply-automatic-config-updates'], cwd=self.stack, timeout=3600)
         self.stage = 'start-errors-only-services'
-        self.dc('up', '-d', '--wait', '--wait-timeout', '900', timeout=1000)
+        print('SENTRY_STAGE ' + self.stage, flush=True)
+        try: self.dc('up', '-d', '--wait', '--wait-timeout', '900', timeout=1000)
+        except Exception:
+            self.startup_diagnostics()
+            raise
         self.verify_inventory()
         self.stage = 'verify-effective-runtime-privacy'
+        print('SENTRY_STAGE ' + self.stage, flush=True)
         script = 'assert settings.SENTRY_BEACON is False; assert settings.SENTRY_AIR_GAP is True; assert not settings.SENTRY_SDK_CONFIG.get("dsn"); print("RUNTIME_PRIVACY_VERIFIED")'
         effective = self.dc('exec', '-T', 'web', 'sentry', 'exec', '-c', script)
         require(b'RUNTIME_PRIVACY_VERIFIED' in effective.stdout, 'Effective runtime monitoring/beacon configuration not verified')
@@ -283,6 +397,7 @@ class Rehearsal:
         bindings = json.loads(self.dc('config', '--format', 'json').stdout)
         require(all(binding.get('host_ip') == '127.0.0.1' for service in bindings['services'].values() for binding in service.get('ports', [])), 'Effective publication not loopback-only')
         self.stage = 'private-user-and-real-sdk-browser-triage'
+        print('SENTRY_STAGE ' + self.stage, flush=True)
         email = 'lab-' + secrets.token_hex(6) + '@example.invalid'; password = secrets.token_urlsafe(32)
         # Official Click command prompts are fed through stdin. No password in argv.
         self.dc('run', '--rm', '-T', 'web', 'createuser', '--superuser', data=(email + '\n' + password + '\n' + password + '\n').encode(), timeout=180)

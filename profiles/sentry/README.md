@@ -4,7 +4,26 @@ This profile uses official Sentry self-hosted **26.11.0**, commit
 `ed4000de385bcd8393f588b28bd320d512b2f165`. The archive checksum is verified
 before safe extraction or execution. No script is piped from the network into a
 shell. `source.lock.json` records the immutable source archive; upstream image
-release tags remain mutable, so this is not an all-images-digest-pinned stack.
+release tags remain mutable except for the narrow Nginx override below, so this
+is not an all-images-digest-pinned stack.
+
+
+`image-overrides.lock.json` overrides only the upstream `nginx:1.31.8-alpine`
+with the official **1.31.10-alpine** image pinned by its registry index digest.
+The [hosted registry probe](https://github.com/amkh3780/observability-incident-lab/actions/runs/47645242425)
+verified the registry bytes and index/amd64/config digests; both original and
+patched image metadata specify `Config.User=root`. The TLS key remains mode
+0600 and is mounted read-only. This is a dependency patch, not a diagnosis or
+claim that the previous startup failure was caused by key permissions.
+
+The [official Nginx advisory index](https://nginx.org/en/security_advisories.html)
+lists HTTP/2 memory corruption [CVE-2026-123007](https://my.f5.com/manage/s/article/K000163926)
+and resolver use-after-free [CVE-2026-123634](https://my.f5.com/manage/s/article/K000163925)
+as fixed in 1.31.9+, and TLS 1.3 early-data excessive CPU usage
+[CVE-2026-132779](https://my.f5.com/manage/s/article/K000163947) as fixed in
+1.31.10+. Applicability depends on enabled features. This patch does not imply a
+complete vulnerability audit of the remaining upstream stack. The immutable
+Sentry source archive/checksum and its errors-only profile remain unchanged.
 
 The officially supported `errors-only` profile includes Issues, Alerts,
 Integrations, Dashboards, Releases and Errors. This lab verifies a small subset:
@@ -79,3 +98,10 @@ or blocked runs must not be described as successful deployment evidence.
 Official references: [self-hosted requirements and monitoring](https://develop.sentry.dev/self-hosted/),
 [errors-only scope](https://develop.sentry.dev/self-hosted/optional-features/errors-only/),
 [pinned installer](https://github.com/getsentry/self-hosted/blob/ed4000de385bcd8393f588b28bd320d512b2f165/install.sh).
+
+Startup failures produce only fixed service/state/health/error-category enums,
+exit codes and OOM booleans. Service names come from the pinned upstream Compose;
+foreign project/owner entries are rejected before any log read. Private log-tail
+classification is limited to 80 lines over five minutes, 20 seconds and a 64 KiB
+CLI output-file cap. Raw logs, paths, container IDs and configuration values are
+never echoed or published by this diagnostic path.
