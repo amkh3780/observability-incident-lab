@@ -5,8 +5,9 @@ const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const Sentry = require('@sentry/node');
 const {chromium} = require('playwright');
+const {setupPayload, verifySetup} = require('./setup.cjs');
 const privateEvent = require('./privacy.cjs');
-const {stages, networkCode, pathClass, failureDiagnostic} = require('./diagnostics.cjs');
+const {stages, networkCode, resourceKinds, pathClass, failureDiagnostic} = require('./diagnostics.cjs');
 let stage = 'configuration';
 let failedStage;
 let diagnostic;
@@ -59,7 +60,7 @@ async function emitSyntheticErrors(dsn, canary, base) {
   const server = await chromium.launchServer({headless: true, host: '127.0.0.1', args: ['--class=portfolio-' + config.owner]});
   let browser, page;
   let navigationStatus = -1;
-  const diagnosticState = {apiRouteKind: 'none', apiStatus: -1};
+  const diagnosticState = {apiRouteKind: 'none', apiStatus: -1, blockedNavigationCount: 0, blockedResourceCount: 0, resourceFailures: {}, networkFailures: {}};
   try {
     enter('identity');
     const browserProcess = server.process();
@@ -69,7 +70,12 @@ async function emitSyntheticErrors(dsn, canary, base) {
     const context = await browser.newContext({viewport: {width: 1600, height: 1100}, deviceScaleFactor: 1});
     // Block telemetry, third-party assets and navigation outside this owned origin.
     await context.route('**/*', route => {
-      try { return new URL(route.request().url()).origin === origin.origin ? route.continue() : route.abort(); }
+      try {
+        if (new URL(route.request().url()).origin === origin.origin) return route.continue();
+        diagnosticState.blockedResourceCount++;
+        if (route.request().isNavigationRequest()) diagnosticState.blockedNavigationCount++;
+        return route.abort();
+      }
       catch (_) { return route.abort(); }
     });
     page = await context.newPage();
@@ -77,6 +83,9 @@ async function emitSyntheticErrors(dsn, canary, base) {
       try {
         if (new URL(request.url()).origin === origin.origin) {
           const recognized = networkCode({message: request.failure()?.errorText});
+          const kind = resourceKinds.includes(request.resourceType()) ? request.resourceType() : 'other';
+          diagnosticState.resourceFailures[kind] = (diagnosticState.resourceFailures[kind] || 0) + 1;
+          diagnosticState.networkFailures[recognized] = (diagnosticState.networkFailures[recognized] || 0) + 1;
           if (recognized !== 'none-recognized') diagnosticState.requestNetworkCode = recognized;
         }
       } catch (_) { /* No request URL or error text leaves memory. */ }
@@ -97,7 +106,7 @@ async function emitSyntheticErrors(dsn, canary, base) {
     enter('login-redirect');
     await page.waitForURL(url => !url.pathname.includes('/auth/login'), {timeout: 60000});
     async function api(route, method = 'GET', body) {
-      diagnosticState.apiRouteKind = route === 'organizations/' ? 'organizations' : (/^organizations\/.+\/teams\/$/.test(route) ? 'teams' : (/^teams\/.+\/projects\/$/.test(route) ? 'projects' : (route.includes('/keys/') ? 'keys' : (route.includes('/issues/') ? 'issues' : (route.includes('/events/latest/') ? 'latest-event' : (route.startsWith('issues/') ? 'resolve' : 'none'))))));
+      diagnosticState.apiRouteKind = route.startsWith('internal/options/') ? 'setup-options' : route === 'organizations/' ? 'organizations' : (/^organizations\/.+\/teams\/$/.test(route) ? 'teams' : (/^teams\/.+\/projects\/$/.test(route) ? 'projects' : (route.includes('/keys/') ? 'keys' : (route.includes('/issues/') ? 'issues' : (route.includes('/events/latest/') ? 'latest-event' : (route.startsWith('issues/') ? 'resolve' : 'none'))))));
       diagnosticState.apiStatus = -1;
       const cookies = await context.cookies(config.base);
       const csrf = cookies.find(cookie => cookie.name === 'sc') || cookies.find(cookie => cookie.name === 'csrftoken');
@@ -106,8 +115,26 @@ async function emitSyntheticErrors(dsn, canary, base) {
         ...(body ? {data: body} : {}), timeout: 30000});
       diagnosticState.apiStatus = response.status();
       if (!response.ok()) throw Error('Private fixture API request failed');
+      if (route.startsWith('internal/options/') && method === 'PUT') {
+        assert.equal(response.status(), 200);
+        return null; // Official SystemOptionsEndpoint deliberately returns empty200.
+      }
       return response.json();
     }
+    enter('initial-setup');
+    const requiredRoute = 'internal/options/?query=is:required';
+    const requiredOptions = await api(requiredRoute);
+    const configuration = setupPayload(requiredOptions, config.base, config.email);
+    await api(requiredRoute, 'PUT', configuration);
+    verifySetup(await api(requiredRoute), configuration, config.base);
+    enter('setup-navigation');
+    navigationStatus = -1;
+    const setupResponse = await page.reload({waitUntil: 'domcontentloaded', timeout: 60000});
+    navigationStatus = setupResponse?.status() ?? -1;
+    assert.ok(navigationStatus >= 200 && navigationStatus < 300);
+    enter('setup-verification');
+    // Read one public bootstrap boolean only; never export the complete object.
+    assert.equal(await page.evaluate(() => window.__initialData?.needsUpgrade === false), true);
     enter('fixture-setup');
     let organizations = await api('organizations/');
     if (!organizations.length) organizations = [await api('organizations/', 'POST', {name: 'Synthetic incident lab', slug: 'incident-lab', agreeTerms: true})];
@@ -129,17 +156,28 @@ async function emitSyntheticErrors(dsn, canary, base) {
     const event = await api(`issues/${issue.id}/events/latest/`);
     assert.equal(JSON.stringify(event).includes(canary), false);
     assert.ok(JSON.stringify(event).includes('synthetic-worker.cjs'));
-    enter('issues-screenshot');
-    await page.goto(config.base + `/organizations/${org}/issues/?project=${project.id}`, {waitUntil: 'domcontentloaded'});
+    enter('issues-navigation');
+    navigationStatus = -1;
+    const issuesResponse = await page.goto(config.base + `/organizations/${org}/issues/?project=${project.id}`, {waitUntil: 'domcontentloaded', timeout: 60000});
+    navigationStatus = issuesResponse?.status() ?? -1;
+    assert.ok(navigationStatus >= 200 && navigationStatus < 300);
+    enter('issues-title');
     await page.getByText(/Synthetic dependency unavailable/).first().waitFor({timeout: 60000});
+    enter('issues-screenshot');
     await page.screenshot({path: path.join(output, 'sentry-issues.png'), fullPage: false});
     enter('status-mutation');
     await api(`issues/${issue.id}/`, 'PUT', {status: 'resolved'});
     assert.equal((await api(`issues/${issue.id}/`)).status, 'resolved');
-    enter('detail-screenshot');
-    await page.goto(config.base + `/organizations/${org}/issues/${issue.id}/?project=${project.id}`, {waitUntil: 'domcontentloaded'});
+    enter('detail-navigation');
+    navigationStatus = -1;
+    const detailResponse = await page.goto(config.base + `/organizations/${org}/issues/${issue.id}/?project=${project.id}`, {waitUntil: 'domcontentloaded', timeout: 60000});
+    navigationStatus = detailResponse?.status() ?? -1;
+    assert.ok(navigationStatus >= 200 && navigationStatus < 300);
+    enter('detail-title');
     await page.getByText(/Synthetic dependency unavailable/).first().waitFor({timeout: 60000});
+    enter('detail-status');
     await page.getByText('Resolved', {exact: true}).first().waitFor({timeout: 60000});
+    enter('detail-screenshot');
     await page.screenshot({path: path.join(output, 'sentry-issue-detail.png'), fullPage: false});
     enter('proof');
     fs.writeFileSync(path.join(config.runtime, 'proof.json'), JSON.stringify({syntheticEventIngested: true,
@@ -151,7 +189,7 @@ async function emitSyntheticErrors(dsn, canary, base) {
     if (page) {
       let timer;
       try {
-        const selectors = {email: 'input[name="email"]', username: 'input[name="username"]', password: 'input[name="password"]', submit: 'button[type="submit"], input[type="submit"]', forms: 'form', alerts: '[role="alert"]'};
+        const selectors = {email: 'input[name="email"]', username: 'input[name="username"]', password: 'input[name="password"]', submit: 'button[type="submit"], input[type="submit"]', forms: 'form', alerts: '[role="alert"]', name: 'input[name="name"]', adminEmail: 'input[name="system.admin-email"]', urlPrefix: 'input[name="system.url-prefix"]', terms: 'input[name="agreeTerms"], input[name="terms"]'};
         const counted = await Promise.race([
           Promise.all(Object.entries(selectors).map(async ([name, selector]) => [name, await page.locator(selector).count(), await page.locator(':is(' + selector + '):visible').count()])),
           new Promise((_, reject) => {timer = setTimeout(() => reject(Error('count deadline')), 1000);}),
@@ -159,6 +197,7 @@ async function emitSyntheticErrors(dsn, canary, base) {
         counts = Object.fromEntries(counted.map(([name, count]) => [name, count]));
         diagnosticState.visibleCounts = Object.fromEntries(counted.map(([name, , visible]) => [name, visible]));
         diagnosticState.pathClass = pathClass(page.url());
+        diagnosticState.originMatches = new URL(page.url()).origin === origin.origin;
       } catch (_) { /* Missing/closed page is represented by -1, never HTML. */ }
       finally { clearTimeout(timer); }
     }

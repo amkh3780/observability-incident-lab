@@ -25,7 +25,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 GIB = 1024 ** 3
-BROWSER_STAGES = {'configuration', 'launch', 'identity', 'context', 'tls-login', 'login-goto', 'login-email', 'login-password', 'login-submit', 'login-redirect', 'fixture-setup', 'sdk-ingestion', 'grouping', 'backend-privacy', 'issues-screenshot', 'status-mutation', 'detail-screenshot', 'proof', 'cleanup'}
+BROWSER_STAGES = {'configuration', 'launch', 'identity', 'context', 'tls-login', 'login-goto', 'login-email', 'login-password', 'login-submit', 'login-redirect', 'initial-setup', 'setup-navigation', 'setup-verification', 'fixture-setup', 'sdk-ingestion', 'grouping', 'backend-privacy', 'issues-screenshot', 'issues-navigation', 'issues-title', 'status-mutation', 'detail-navigation', 'detail-title', 'detail-status', 'detail-screenshot', 'proof', 'cleanup'}
 SENTRY_REPORTING_OVERRIDE = 'SENTRY_SDK_CONFIG = {**SENTRY_SDK_CONFIG, "dsn": None, "backend_dsn": None, "relay_dsn": None, "sentry_mirror_dsn": None}'
 OWNER_LABEL = 'io.incident-lab.owner'
 # Exact service names from the checksum-verified official 26.11.0 Compose.
@@ -219,15 +219,15 @@ def inventory_summary(containers, volumes, declared, project, owner):
 
 
 def browser_diagnostic(stderr):
-    fields = {'email', 'username', 'password', 'submit', 'forms', 'alerts'}
+    fields = {'email', 'username', 'password', 'submit', 'forms', 'alerts', 'name', 'adminEmail', 'urlPrefix', 'terms'}
     codes = {'ERR_CERT_AUTHORITY_INVALID', 'ERR_CERT_COMMON_NAME_INVALID', 'ERR_CERT_DATE_INVALID', 'ERR_SSL_PROTOCOL_ERROR', 'ERR_CONNECTION_REFUSED', 'ERR_CONNECTION_RESET', 'ERR_NAME_NOT_RESOLVED', 'ERR_ABORTED', 'ERR_FAILED', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EPROTO', 'SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'none-recognized'}
     for line in stderr[-65536:].splitlines():
         if not line.startswith(b'SENTRY_BROWSER_DIAGNOSTIC '): continue
         try:
             value = json.loads(line[len(b'SENTRY_BROWSER_DIAGNOSTIC '):])
-            if set(value) != {'stage', 'errorKind', 'networkCode', 'requestNetworkCode', 'navigationStatus', 'fieldCounts', 'visibleFieldCounts', 'pathClass', 'apiRouteKind', 'apiStatus'}: continue
+            if set(value) != {'stage', 'errorKind', 'networkCode', 'requestNetworkCode', 'navigationStatus', 'fieldCounts', 'visibleFieldCounts', 'pathClass', 'apiRouteKind', 'apiStatus', 'originMatches', 'blockedNavigationCount', 'blockedResourceCount', 'resourceFailures', 'networkFailures'}: continue
             if value['stage'] not in BROWSER_STAGES or value['errorKind'] not in {'Error', 'TimeoutError', 'AssertionError', 'TypeError', 'Other'} or value['networkCode'] not in codes or value['requestNetworkCode'] not in codes: continue
-            if value['pathClass'] not in {'auth', 'setup', 'other', 'unknown'} or value['apiRouteKind'] not in {'organizations', 'teams', 'projects', 'keys', 'issues', 'latest-event', 'resolve', 'none'}: continue
+            if value['pathClass'] not in {'auth', 'setup', 'onboarding', 'organization-issues', 'issue-detail', 'error', 'other', 'unknown'} or value['apiRouteKind'] not in {'setup-options', 'organizations', 'teams', 'projects', 'keys', 'issues', 'latest-event', 'resolve', 'none'}: continue
             api_status = value['apiStatus']
             if type(api_status) is not int or not (api_status == -1 or 100 <= api_status <= 599): continue
             status = value['navigationStatus']
@@ -236,6 +236,12 @@ def browser_diagnostic(stderr):
             if not isinstance(counts, dict) or set(counts) != fields or not all(type(count) is int and -1 <= count <= 1000 for count in counts.values()): continue
             visible = value['visibleFieldCounts']
             if not isinstance(visible, dict) or set(visible) != fields or not all(type(count) is int and -1 <= count <= 1000 for count in visible.values()): continue
+            if type(value['originMatches']) is not bool: continue
+            if not all(type(value[key]) is int and 0 <= value[key] <= 1000000 for key in ('blockedNavigationCount', 'blockedResourceCount')): continue
+            resources = value['resourceFailures']; failures = value['networkFailures']
+            if not isinstance(resources, dict) or set(resources) != {'document', 'script', 'stylesheet', 'image', 'font', 'xhr', 'fetch', 'other'}: continue
+            if not isinstance(failures, dict) or set(failures) != codes: continue
+            if not all(type(count) is int and 0 <= count <= 1000000 for count in [*resources.values(), *failures.values()]): continue
             return value
         except (ValueError, TypeError): continue
     return None
