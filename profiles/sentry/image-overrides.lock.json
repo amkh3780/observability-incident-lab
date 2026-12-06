@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "service": "nginx",
+  "upstreamImage": "nginx:1.31.8-alpine",
+  "image": "nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae",
+  "indexDigest": "sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae",
+  "amd64Digest": "sha256:54845972134f849c623fe5cfbedee7e1d35a5708c84a4f36bf9471a9b7aa673d",
+  "configDigest": "sha256:ad0c3809e9f90cc9fd46313d8580b6d41c776ffb54861dab70bc4737c839daa2",
+  "configUser": "root",
+  "verifiedBy": "https://github.com/amkh3780/observability-incident-lab/actions/runs/47645242425",
+  "advisoryIndex": "https://nginx.org/en/security_advisories.html",
+  "addressedAdvisories": [
+    {"cve": "CVE-2026-123007", "url": "https://my.f5.com/manage/s/article/K000163926"},
+    {"cve": "CVE-2026-123634", "url": "https://my.f5.com/manage/s/article/K000163925"},
+    {"cve": "CVE-2026-132779", "url": "https://my.f5.com/manage/s/article/K000163947"}
+  ]
+}
