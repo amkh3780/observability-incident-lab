@@ -1,0 +1,52 @@
+name: ELK incident rehearsal
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: elk-incident-rehearsal
+  cancel-in-progress: false
+jobs:
+  rehearse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+      - name: Install locked publication security tooling
+        run: |
+          python3 -m pip install --require-hashes -r tools/security/requirements.txt
+          python3 tools/install.py gitleaks
+      - name: Scan complete source and Git history
+        run: |
+          python3 tools/security/check_paths.py --full-history
+          python3 tools/security/check_secrets.py --full-history
+      - name: Install isolated-browser dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libnss3-tools
+          npm ci --prefix tools/elk
+          cd tools/elk
+          npx playwright install --with-deps chromium
+      - name: Run actual disposable incident scenario
+        run: python3 tools/elk/run.py --output build/elk-evidence
+      - name: Validate closed evidence allowlist
+        run: python3 tools/security/check_evidence.py --profile elk --directory build/elk-evidence
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: elk-evidence
+          path: |
+            build/elk-evidence/summary.json
+            build/elk-evidence/*.png
+          if-no-files-found: error
+          retention-days: 7
