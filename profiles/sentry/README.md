@@ -4,7 +4,41 @@ This profile uses official Sentry self-hosted **26.11.0**, commit
 `ed4000de385bcd8393f588b28bd320d512b2f165`. The archive checksum is verified
 before safe extraction or execution. No script is piped from the network into a
 shell. `source.lock.json` records the immutable source archive; upstream image
-release tags remain mutable, so this is not an all-images-digest-pinned stack.
+release tags remain mutable except for the narrow Nginx and Relay overrides below, so this
+is not an all-images-digest-pinned stack.
+
+
+`image-overrides.lock.json` overrides only the upstream `nginx:1.31.8-alpine`
+with the official **1.31.10-alpine** image pinned by its registry index digest.
+The [hosted registry probe](https://github.com/amkh3780/observability-incident-lab/actions/runs/47645242425)
+verified the registry bytes and index/amd64/config digests; both original and
+patched image metadata specify `Config.User=root`. The TLS key remains mode
+0600 and is mounted read-only. This is a dependency patch, not a diagnosis or
+claim that the previous startup failure was caused by key permissions.
+
+The [official Nginx advisory index](https://nginx.org/en/security_advisories.html)
+lists HTTP/2 memory corruption [CVE-2026-123007](https://my.f5.com/manage/s/article/K000163926)
+and resolver use-after-free [CVE-2026-123634](https://my.f5.com/manage/s/article/K000163925)
+as fixed in 1.31.9+, and TLS 1.3 early-data excessive CPU usage
+[CVE-2026-132779](https://my.f5.com/manage/s/article/K000163947) as fixed in
+1.31.10+. Applicability depends on enabled features. This patch does not imply a
+complete vulnerability audit of the remaining upstream stack. The immutable
+Sentry source archive/checksum and its errors-only profile remain unchanged.
+
+
+`relay-volume-contract.json` records a second narrow compatibility override.
+The [official Relay 26.11.0 Dockerfile](https://github.com/getsentry/relay/blob/26.11.0/Dockerfile.release)
+declares `VOLUME ["/etc/relay", "/work"]`; upstream Compose only binds its private
+configuration at the child `/work/.relay`. The lab explicitly mounts two named,
+owner-labeled parent volumes at `/etc/relay` and `/work`, preserving that exact
+read-only child bind. Docker initializes the parent volumes from the image's
+existing directory contents/ownership. These declarations prevent two otherwise
+anonymous mounts; they do not authorize any generic anonymous or foreign volume.
+The source checksum is recorded separately from the unchanged Sentry archive.
+Anonymous GHCR registry inspection independently confirmed those exact image
+volume paths and verified index/config bytes. The private `.env` pins only
+`RELAY_IMAGE` to that recorded release index digest, and resolved Compose output
+must match it before installation. Other upstream images remain unchanged.
 
 The officially supported `errors-only` profile includes Issues, Alerts,
 Integrations, Dashboards, Releases and Errors. This lab verifies a small subset:
@@ -43,7 +77,7 @@ project, create volumes/configuration, generate Relay and server keys, build
 local images, bootstrap databases/queues/S3 and migrate schemas. The lab passes
 `--skip-user-creation --no-report-self-hosted-issues
 --apply-automatic-config-updates`, sets `REPORT_SELF_HOSTED_ISSUES=0`, and adds
-`SENTRY_BEACON=False`, `SENTRY_AIR_GAP=True`, disabled self-reporting DSNs and a
+`SENTRY_BEACON=False`, `SENTRY_AIR_GAP=True`, disabled explicit external SDK DSN targets and a
 dummy mail backend before installation. Optional CDN asset setup, GeoIP account
 updates and custom-CA downloads are not enabled. Image/package downloads still
 contact their registries; no claim of network disconnection is made.
@@ -79,3 +113,22 @@ or blocked runs must not be described as successful deployment evidence.
 Official references: [self-hosted requirements and monitoring](https://develop.sentry.dev/self-hosted/),
 [errors-only scope](https://develop.sentry.dev/self-hosted/optional-features/errors-only/),
 [pinned installer](https://github.com/getsentry/self-hosted/blob/ed4000de385bcd8393f588b28bd320d512b2f165/install.sh).
+
+Startup failures produce only fixed service/state/health/error-category enums,
+exit codes and OOM booleans. Service names come from the pinned upstream Compose;
+foreign project/owner entries are rejected before any log read. Private log-tail
+classification is limited to 80 lines over five minutes, 20 seconds and a 64 KiB
+CLI output-file cap. Raw logs, paths, container IDs and configuration values are
+never echoed or published by this diagnostic path.
+
+The runtime SDK configuration preserves upstream `release` and `environment`
+metadata required to render the login UI. It clears explicit `dsn`,
+`backend_dsn`, `relay_dsn` and `sentry_mirror_dsn` targets and verifies this at
+runtime. Upstream local internal-project instrumentation may remain; this is not
+a claim that all self-instrumentation is disabled. Installer issue reporting is
+opted out and the external beacon is disabled separately.
+
+Browser failure diagnostics contain fixed login/API stage names, exception and
+recognized network-code enums, HTTP status numbers, URL path classes and total/
+visible form-field counts only. No field values, page text/HTML, raw errors,
+URLs or failure screenshots are saved or published.

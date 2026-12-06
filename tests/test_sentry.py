@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import contextlib
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +58,165 @@ class SentryBoundary(unittest.TestCase):
             self.assertEqual(lab.stage, 'private-user-and-real-sdk-browser-triage')
         lab.report_browser_failure(b'private diagnostic content\nSENTRY_BROWSER_FAILED tls-login\n')
         self.assertEqual(lab.stage, 'browser-tls-login')
+
+    def diagnostic_fixture(self, owner='fixture-owner', project='fixture-project'):
+        return {'Id': 'a' * 64, 'Config': {'Labels': {'com.docker.compose.project': project, runner.OWNER_LABEL: owner, 'com.docker.compose.service': 'nginx'}, 'User': ''}, 'State': {'Status': 'restarting', 'Health': {'Status': 'unhealthy'}, 'ExitCode': 1, 'OOMKilled': False}}
+
+    def test_closed_container_diagnostics_reject_foreign_owner_and_values(self):
+        entry = self.diagnostic_fixture()
+        result = runner.safe_container_status(entry, 'fixture-project', 'fixture-owner')
+        self.assertEqual(result, {'service': 'nginx', 'state': 'restarting', 'health': 'unhealthy', 'exitCode': 1, 'oomKilled': False, 'imageUser': 'root-default'})
+        self.assertNotIn('a' * 64, json.dumps(result))
+        for field, value in ((runner.OWNER_LABEL, 'foreign'), ('com.docker.compose.project', 'foreign'), ('com.docker.compose.service', 'private-canary')):
+            entry = self.diagnostic_fixture(); entry['Config']['Labels'][field] = value
+            with self.assertRaises(RuntimeError): runner.safe_container_status(entry, 'fixture-project', 'fixture-owner')
+        entry = self.diagnostic_fixture(); entry['State']['Status'] = 'private-canary'
+        with self.assertRaises(RuntimeError): runner.safe_container_status(entry, 'fixture-project', 'fixture-owner')
+        entry = self.diagnostic_fixture(); entry['State']['ExitCode'] = 'private-canary'
+        with self.assertRaises(RuntimeError): runner.safe_container_status(entry, 'fixture-project', 'fixture-owner')
+
+    def test_private_log_classification_is_closed_and_byte_bounded(self):
+        value = runner.classify_private_logs(b'private-canary SSL cannot load certificate /private/key: Permission denied')
+        self.assertIn('tls-key-permission', value)
+        self.assertNotIn('private-canary', json.dumps(value)); self.assertNotIn('/private/key', json.dumps(value))
+        self.assertEqual(runner.classify_private_logs(b'x' * 65536 + b'no space left on device'), ['no-recognized-error'])
+        self.assertEqual(runner.classify_private_logs(b'InvalidAccessKeyId private-canary'), ['authentication-rejected'])
+
+    def test_foreign_diagnostic_entry_never_reads_container_logs(self):
+        lab = runner.Rehearsal.__new__(runner.Rehearsal)
+        lab.owner = 'fixture-owner'; lab.project = 'fixture-project'
+        entry = self.diagnostic_fixture(owner='foreign-owner')
+        calls = []
+        def command(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, (('a' * 12).encode() if args[1] == 'ps' else json.dumps([entry]).encode()), b'')
+        lab.command = command; lab.private_container_log_tail = mock.Mock()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output): lab.startup_diagnostics()
+        self.assertEqual(output.getvalue().strip(), 'SENTRY_STARTUP_DIAGNOSTIC inspection-rejected')
+        lab.private_container_log_tail.assert_not_called()
+        self.assertEqual(calls[0][-2:], ['--filter', 'label=' + runner.OWNER_LABEL + '=fixture-owner'])
+
+    def test_diagnostic_log_capture_enforces_actual_child_file_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); binary = root / 'docker'
+            binary.write_text('#!' + sys.executable + '\nimport os\nos.write(1,b"x"*131072)\n')
+            binary.chmod(0o700)
+            lab = runner.Rehearsal.__new__(runner.Rehearsal)
+            lab.private = root; lab.env = {'PATH': str(root)}
+            captured = lab.private_container_log_tail('a' * 64)
+            self.assertEqual(len(captured), 65536)
+            self.assertEqual(captured, b'x' * 65536)
+
+    def test_only_reviewed_official_nginx_image_is_overridden(self):
+        override = json.loads((ROOT / 'profiles/sentry/image-overrides.lock.json').read_text())
+        compose = {'services': {'nginx': {'image': 'nginx:1.31.8-alpine'}, 'web': {'image': 'ghcr.io/getsentry/sentry:26.11.0'}}}
+        runner.apply_nginx_override(compose, override)
+        self.assertEqual(compose['services']['nginx']['image'], override['image'])
+        self.assertEqual(compose['services']['web']['image'], 'ghcr.io/getsentry/sentry:26.11.0')
+        for field, value in (('service', 'web'), ('image', 'evil.invalid/nginx:1.31.10-alpine@' + override['indexDigest']), ('indexDigest', 'sha256:' + '0' * 64), ('configUser', '101')):
+            changed = {**override, field: value}
+            original = {'services': {'nginx': {'image': 'nginx:1.31.8-alpine'}}}
+            with self.assertRaises(RuntimeError): runner.apply_nginx_override(original, changed)
+            self.assertEqual(original['services']['nginx']['image'], 'nginx:1.31.8-alpine')
+        with self.assertRaises(RuntimeError): runner.apply_nginx_override({'services': {'nginx': {'image': 'nginx:unexpected'}}}, override)
+
+    def test_inventory_anonymous_owned_mount_is_diagnosed_but_rejected(self):
+        anonymous = 'b' * 64
+        container = self.diagnostic_fixture()
+        container['Mounts'] = [{'Type': 'volume', 'Name': anonymous, 'Destination': '/private-canary/path'}]
+        volumes = [{'Name': 'declared-fixture', 'Labels': {runner.OWNER_LABEL: 'fixture-owner'}}, {'Name': anonymous, 'Labels': {}}]
+        summary = runner.inventory_summary([container], volumes, {'declared-fixture'}, 'fixture-project', 'fixture-owner')
+        self.assertEqual(summary['unexpectedContainerCount'], 0)
+        self.assertEqual(summary['unexpectedVolumeCount'], 1)
+        undeclared = next(group for group in summary['volumeGroups'] if not group['declared'])
+        self.assertTrue(undeclared['anonymousNameShape']); self.assertFalse(undeclared['ownerMatches'])
+        self.assertEqual(undeclared['referencingServices'], ['nginx'])
+        public = json.dumps(summary)
+        for private in (anonymous, '/private-canary/path', 'declared-fixture', 'fixture-owner', 'fixture-project'):
+            self.assertNotIn(private, public)
+
+    def test_inventory_foreign_labels_do_not_authorize_mount_ownership(self):
+        container = self.diagnostic_fixture(owner='foreign-private-canary')
+        container['Config']['Labels']['com.docker.compose.service'] = 'private-canary-service'
+        container['Mounts'] = [{'Type': 'volume', 'Name': 'private-canary-volume'}]
+        summary = runner.inventory_summary([container], [{'Name': 'private-canary-volume', 'Labels': {}}], set(), 'fixture-project', 'fixture-owner')
+        self.assertEqual(summary['unexpectedContainerCount'], 1)
+        self.assertEqual(summary['containerGroups'][0]['service'], 'unknown-service')
+        self.assertEqual(summary['volumeGroups'][0]['referencingServices'], [])
+        self.assertNotIn('private-canary', json.dumps(summary))
+
+    def test_verify_inventory_sets_distinct_stage_and_keeps_strict_rejection(self):
+        lab = runner.Rehearsal.__new__(runner.Rehearsal)
+        lab.owner = 'fixture-owner'; lab.project = 'fixture-project'; lab.volumes = set()
+        entry = self.diagnostic_fixture(); entry['Mounts'] = []
+        def command(args, **kwargs):
+            if args[1] == 'ps': data = ('a' * 12).encode()
+            elif args[1] == 'inspect': data = json.dumps([entry]).encode()
+            elif args[2] == 'ls': data = b'private-canary-volume'
+            else: data = json.dumps([{'Name': 'private-canary-volume', 'Labels': {}}]).encode()
+            return subprocess.CompletedProcess(args, 0, data, b'')
+        lab.command = command; output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(RuntimeError): lab.verify_inventory()
+        self.assertEqual(lab.stage, 'verify-resource-inventory')
+        self.assertIn('"unexpectedVolumeCount": 1', output.getvalue())
+        self.assertNotIn('private-canary', output.getvalue())
+
+    def test_exact_relay_parent_volumes_preserve_private_readonly_child(self):
+        override = json.loads((ROOT / 'profiles/sentry/relay-volume-contract.json').read_text())
+        child = {'type': 'bind', 'source': './relay', 'target': '/work/.relay', 'read_only': True}
+        compose = {'services': {'relay': {'image': '$RELAY_IMAGE', 'volumes': [child.copy(), {'type': 'bind', 'source': './geoip', 'target': '/geoip', 'read_only': True}]}}, 'volumes': {}}
+        runner.apply_relay_volume_overrides(compose, 'fixture-owner', override)
+        self.assertEqual(compose['services']['relay']['volumes'][0], child)
+        self.assertEqual({mount['target'] for mount in compose['services']['relay']['volumes']}, {'/work/.relay', '/geoip', '/etc/relay', '/work'})
+        self.assertEqual(set(compose['volumes']), {'sentry-relay-config', 'sentry-relay-work'})
+        self.assertTrue(all(volume['labels'][runner.OWNER_LABEL] == 'fixture-owner' for volume in compose['volumes'].values()))
+        with self.assertRaises(RuntimeError): runner.apply_relay_volume_overrides(compose, 'fixture-owner', override)
+        for field, value in (('image', 'ghcr.io/foreign/relay:26.11.0@' + override['indexDigest']), ('indexDigest', 'sha256:' + '0' * 64), ('imageVolumes', ['/etc/relay', '/unknown'])):
+            with self.assertRaises(RuntimeError): runner.apply_relay_volume_overrides(compose, 'fixture-owner', {**override, field: value})
+        changed = {**override, 'mappings': {**override['mappings'], 'arbitrary': '/unknown'}}
+        with self.assertRaises(RuntimeError): runner.apply_relay_volume_overrides(compose, 'fixture-owner', changed)
+        # Explicit declarations pass only with the verified owner; an unrelated
+        # anonymous mount continues to fail the global inventory contract.
+        owned = [{'Name': name, 'Labels': {runner.OWNER_LABEL: 'fixture-owner'}} for name in compose['volumes']]
+        summary = runner.inventory_summary([], owned, set(compose['volumes']), 'fixture-project', 'fixture-owner')
+        self.assertEqual(summary['unexpectedVolumeCount'], 0)
+        summary = runner.inventory_summary([], owned + [{'Name': 'c' * 64, 'Labels': {}}], set(compose['volumes']), 'fixture-project', 'fixture-owner')
+        self.assertEqual(summary['unexpectedVolumeCount'], 1)
+
+    def test_reporting_override_preserves_required_frontend_metadata(self):
+        original = {'release': 'fixture-release', 'environment': 'fixture-environment', 'dsn': 'private-target', 'backend_dsn': 'private-target', 'relay_dsn': 'private-target', 'sentry_mirror_dsn': 'private-target', 'upstreamOption': True}
+        namespace = {'SENTRY_SDK_CONFIG': original.copy()}
+        exec(runner.SENTRY_REPORTING_OVERRIDE, namespace)
+        configured = namespace['SENTRY_SDK_CONFIG']
+        self.assertEqual(configured['release'], original['release'])
+        self.assertEqual(configured['environment'], original['environment'])
+        self.assertTrue(configured['upstreamOption'])
+        self.assertTrue(all(configured[key] is None for key in ('dsn', 'backend_dsn', 'relay_dsn', 'sentry_mirror_dsn')))
+        self.assertEqual(original['dsn'], 'private-target')
+
+    def test_node_browser_diagnostic_never_echoes_input_content(self):
+        program = r"""
+const {failureDiagnostic,pathClass}=require('./tools/sentry/diagnostics.cjs');
+const diagnostic=failureDiagnostic('login-email',{name:'TimeoutError',message:'net::ERR_CERT_AUTHORITY_INVALID https://private-canary/path'}, {email:0,password:0,forms:0,username:'private-canary'},500,{visibleCounts:{email:0,password:0},pathClass:pathClass('https://private-canary/setup/wizard/'),apiRouteKind:'keys',apiStatus:403,requestNetworkCode:'ERR_CONNECTION_REFUSED'});
+if(JSON.stringify(diagnostic).includes('private-canary'))throw Error('private data retained');
+console.log(JSON.stringify(diagnostic));
+"""
+        result = subprocess.run(['node', '-e', program], cwd=ROOT, capture_output=True, check=True)
+        diagnostic = json.loads(result.stdout)
+        self.assertEqual(diagnostic['networkCode'], 'ERR_CERT_AUTHORITY_INVALID')
+        self.assertEqual(diagnostic['pathClass'], 'setup')
+        self.assertEqual(diagnostic['apiRouteKind'], 'keys')
+        self.assertEqual(diagnostic['apiStatus'], 403)
+        self.assertEqual(diagnostic['fieldCounts']['username'], -1)
+        self.assertEqual(diagnostic['visibleFieldCounts']['email'], 0)
+        accepted = runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC ' + result.stdout)
+        self.assertEqual(accepted, diagnostic)
+        for field, value in (('networkCode', 'private-canary'), ('apiRouteKind', 'private-canary'), ('navigationStatus', True), ('apiStatus', 1000), ('fieldCounts', {**diagnostic['fieldCounts'], 'email': 'private-canary'}), ('visibleFieldCounts', {**diagnostic['visibleFieldCounts'], 'email': True}), ('pathClass', '/private-canary')):
+            bad = {**diagnostic, field: value}
+            self.assertIsNone(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC ' + json.dumps(bad).encode()))
+        self.assertIsNone(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC ' + json.dumps({**diagnostic, 'url': 'private-canary'}).encode()))
 
     def test_exact_unit_disk_and_swap_gate(self):
         flags = {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave', 'sse4_1', 'sse4_2', 'popcnt', 'cx16', 'lahf_lm', 'abm'}
@@ -111,7 +271,8 @@ require('./tools/sentry/capture.cjs');
             self.assertEqual(result.returncode, 1)
             self.assertEqual(marker.read_text(), 'closed')
             self.assertNotIn(b'fixture context failure', result.stderr)
-            self.assertEqual(result.stderr.strip(), b'SENTRY_BROWSER_FAILED context')
+            self.assertEqual(result.stderr.splitlines()[0], b'SENTRY_BROWSER_FAILED context')
+            self.assertEqual(runner.browser_diagnostic(result.stderr)['stage'], 'context')
 
     def test_bad_docker_metadata_does_not_skip_private_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:

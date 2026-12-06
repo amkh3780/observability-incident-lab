@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "service": "relay",
+  "release": "26.11.0",
+  "source": "https://raw.githubusercontent.com/getsentry/relay/26.11.0/Dockerfile.release",
+  "sourceSha256": "91749c0693531d95b6ebc06785468caee01bb4dee08f2f3615a1acf6cf4c3cbd",
+  "mappings": {
+    "sentry-relay-config": "/etc/relay",
+    "sentry-relay-work": "/work"
+  },
+  "image": "ghcr.io/getsentry/relay:26.11.0@sha256:730b1adebcb8b2ee560c35a7804e905dc60a9d82959640a80d69db32c706285c",
+  "indexDigest": "sha256:730b1adebcb8b2ee560c35a7804e905dc60a9d82959640a80d69db32c706285c",
+  "configDigest": "sha256:b3cd9be72240901ffe28f4989fc9a7e5587643ecfc8d8ba22cb2444f0f5eb826",
+  "imageVolumes": [
+    "/etc/relay",
+    "/work"
+  ],
+  "registryVerification": "Anonymous registry index and config bytes independently SHA-256 verified."
+}
