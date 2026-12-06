@@ -2,6 +2,8 @@
 const { chromium } = require('playwright');
 const fs = require('node:fs');
 const path = require('node:path');
+const { failureMarker } = require('./diagnostics.cjs');
+let captureStage = 'configuration';
 
 function starttime(pid) {
   const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -65,6 +67,7 @@ async function bounded(operation, milliseconds) {
   try {
     // Playwright creates a detached browser group. Record its REAL leader, never
     // assume that the capture Node process and Chromium share a process group.
+    captureStage = 'browser-launch';
     launchPromise = chromium.launchServer({headless: true, host: '127.0.0.1',
       handleSIGTERM: false, handleSIGINT: false, handleSIGHUP: false,
       args: [`--class=portfolio-${owner}`], timeout: 30000}).then(value => { server = value; return value; });
@@ -74,6 +77,7 @@ async function bounded(operation, milliseconds) {
     identity = {pid: child.pid, starttime: starttime(child.pid), owner};
     fs.writeFileSync(identityPath, JSON.stringify(identity) + '\n', {flag: 'wx', mode: 0o600});
     // The private websocket endpoint remains in memory; never log or persist it.
+    captureStage = 'browser-connect';
     browser = await chromium.connect(server.wsEndpoint());
     const context = await browser.newContext({viewport: {width: 1600, height: 1100}, deviceScaleFactor: 1});
     // Authentication is a real readonly Kibana login, scoped to this TLS origin.
@@ -83,29 +87,42 @@ async function bounded(operation, milliseconds) {
       return requestURL.origin === target.origin ? route.continue() : route.abort();
     });
     const page = await context.newPage();
+    captureStage = 'login-navigation';
     await page.goto(url + '/login', {waitUntil:'domcontentloaded', timeout:90000});
+    captureStage = 'login-username';
     await page.getByLabel('Username', {exact:true}).fill(username, {timeout:90000});
+    captureStage = 'login-password';
     await page.getByLabel('Password', {exact:true}).fill(password);
+    captureStage = 'login-submit';
     await page.getByRole('button', {name:'Log in', exact:true}).click();
+    captureStage = 'login-redirect';
     await page.waitForURL(current => current.pathname !== '/login', {timeout:90000});
+    captureStage = 'dashboard-navigation';
     await page.goto(url + '/app/dashboards#/view/'+encodeURIComponent(dashboard), {waitUntil:'domcontentloaded', timeout:90000});
+    captureStage = 'dashboard-title';
     await page.getByText('Synthetic incident investigation', {exact:true}).first().waitFor({timeout:90000});
+    captureStage = 'panel-titles';
     for (const title of ['Indexed synthetic requests','Synthetic 503 errors','Completed scenario phases',
       'Observed request count by phase','Observed synthetic error rate by phase (%)']) {
       await page.getByText(title, {exact:true}).first().waitFor({timeout:90000});
     }
+    captureStage = 'data-count';
     await page.getByText(String(total), {exact:true}).first().waitFor({timeout:90000});
+    captureStage = 'chart-render';
     await page.locator('canvas').first().waitFor({timeout:90000});
+    captureStage = 'privacy-check';
     const text = await page.locator('body').innerText();
     if (canaries.some(canary => text.includes(canary))) throw Error('Privacy canary visible in actual UI');
     if (await page.locator('[data-test-subj="embeddableError"]').count()) throw Error('Dashboard panel error');
+    captureStage = 'screenshot';
     await page.screenshot({path: path.join(destination, phase+'-kibana.png'), fullPage:true});
+    captureStage = 'browser-cleanup';
     await context.close();
   } finally {
     try { if (!await closeBrowser()) throw Error('Owned browser exit was not verified'); }
+    catch (error) { captureStage = 'browser-cleanup'; throw error; }
     finally { process.removeListener('SIGTERM', terminate); process.removeListener('SIGINT', interrupt); }
   }
 })().catch((error) => {
-  const kind = /ERR_CERT/.test(error.message) ? 'certificate-trust' : error.name;
-  console.error('Browser evidence assertion failed: '+kind+'; no private page content printed.'); process.exitCode = 1;
+  console.error(failureMarker(captureStage, error)); process.exitCode = 1;
 });

@@ -79,6 +79,27 @@ def check_documents(documents, phase, canaries):
     return sum(doc['status'] >= 500 for doc in documents)
 
 
+CAPTURE_STAGES = {
+    'configuration', 'browser-launch', 'browser-connect', 'login-navigation',
+    'login-username', 'login-password', 'login-submit', 'login-redirect',
+    'dashboard-navigation', 'dashboard-title', 'panel-titles', 'data-count',
+    'chart-render', 'privacy-check', 'screenshot', 'browser-cleanup',
+}
+CAPTURE_KINDS = {'error', 'missing-browser', 'certificate-trust', 'timeout', 'privacy-canary', 'panel-error', 'cleanup'}
+
+
+def capture_diagnostic(command, stderr):
+    # Only the owned browser entrypoint may supply this narrow diagnostic. Every
+    # other stderr byte remains private, including appended text on marker lines.
+    if list(command[:2]) != ['node', 'tools/elk/capture.cjs']:
+        return None
+    for line in stderr.decode('utf-8', errors='replace').splitlines():
+        match = re.fullmatch(r'ELK_CAPTURE_FAILURE stage=([a-z-]+) kind=([a-z-]+)', line)
+        if match and match[1] in CAPTURE_STAGES and match[2] in CAPTURE_KINDS:
+            return {'stage':match[1], 'kind':match[2]}
+    return None
+
+
 class Lab:
     def __init__(self, output):
         require(not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=normal'], cwd=ROOT),
@@ -130,6 +151,10 @@ class Lab:
             raise
         self.log.write(stdout + stderr)
         self.log.flush()
+        if process.returncode:
+            diagnostic = capture_diagnostic(command, stderr)
+            if diagnostic:
+                print('CAPTURE_DIAGNOSTIC '+json.dumps(diagnostic), flush=True)
         require(not check or process.returncode == 0, 'Tool failed in ' + self.stage)
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
