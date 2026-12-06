@@ -19,6 +19,42 @@ runner = importlib.util.module_from_spec(spec); spec.loader.exec_module(runner)
 
 
 class SentryBoundary(unittest.TestCase):
+    def test_native_first_use_controls_dismiss_and_wait_without_hiding_dom(self):
+        program = r"""
+const assert=require('node:assert/strict');
+const {dismissFirstUse}=require('./tools/sentry/overlays.cjs');
+function fixture(initiallyVisible, stuck=false) {
+ let visible=initiallyVisible;
+ const calls=[];
+ const page={getByRole(role,options){
+   if(role==='dialog')return {waitFor:async options=>{calls.push('dialog-hidden');assert.equal(options.state,'hidden');assert.equal(visible,false)}};
+   assert.equal(role,'button');assert.equal(options.exact,true);
+   calls.push(options.name);
+   return {waitFor:async options=>{
+     if(options.state==='visible'&&!visible)throw Object.assign(Error(),{name:'TimeoutError'});
+     if(options.state==='hidden'){calls.push('button-hidden');assert.equal(visible,false)}
+   },isVisible:async()=>visible,click:async(...args)=>{assert.equal(args.length,0);calls.push('click');if(!stuck)visible=false}};
+ },getByText(text){return {waitFor:async options=>{assert.equal(options.state,'hidden');calls.push('content-hidden');assert.equal(visible,false)}}}};
+ return {page,calls};
+}
+(async()=>{
+ for(const [view,label] of [['issues','Got It'],['detail','Maybe later']]) {
+   const real=fixture(true);await dismissFirstUse(real.page,view);
+   assert.equal(real.calls[0],label);
+   assert.ok(real.calls.indexOf('click')<real.calls.indexOf('button-hidden'));
+   assert.ok(real.calls.includes('content-hidden'));
+   if(view==='detail')assert.ok(real.calls.includes('dialog-hidden'));
+   const absent=fixture(false);await dismissFirstUse(absent.page,view);
+   assert.ok(!absent.calls.includes('click'));
+   await assert.rejects(dismissFirstUse(fixture(true,true).page,view));
+ }
+ await assert.rejects(dismissFirstUse(fixture(false).page,'unknown'),TypeError);
+ const failure=fixture(false);failure.page.getByRole=()=>({waitFor:async()=>{throw new TypeError('closed')}});
+ await assert.rejects(dismissFirstUse(failure.page,'issues'),TypeError);
+})().catch(error=>{console.error(error);process.exitCode=1});
+"""
+        subprocess.run(['node', '-e', program], cwd=ROOT, capture_output=True, check=True)
+
     def test_official_null_internal_and_external_volume_shapes(self):
         # The pinned 26.11.0 Compose has six external mappings and ten null
         # internal declarations; missing environments occur on three services.
