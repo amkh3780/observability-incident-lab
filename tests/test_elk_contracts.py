@@ -56,6 +56,39 @@ class ElkPrivacyContracts(unittest.TestCase):
             with self.subTest(mutation=mutate),self.assertRaises(RuntimeError):
                 elk.check_documents(docs,'baseline',self.canaries)
 
+    def test_kibana_preboot_plaintext503_retries_without_false_success(self):
+        lab=object.__new__(elk.Lab);lab.kibana='https://127.0.0.1:5601'
+        for response, expected in [(None,False),({},False),({'status':{'overall':{'level':'unavailable'}}},False),
+                                   ({'status':{'overall':{'level':'available'}}},True)]:
+            with self.subTest(response=response):
+                lab.request=lambda *args,**kwargs:response
+                self.assertEqual(lab.kibana_ready(),expected)
+
+    def test_real_ES_TLS_config_is_readonly_mounted_beneath_config_entitlement(self):
+        # Exercise the actual generated config and Docker argument builder up to
+        # the service launch, rather than restating a separate settings fixture.
+        class StopBeforeDocker(Exception): pass
+        with tempfile.TemporaryDirectory() as temporary:
+            lab=object.__new__(elk.Lab);lab.private=Path(temporary)
+            (lab.private/'es').mkdir(mode=0o700)
+            lab.passwords={'elastic':'synthetic-fixture-only'}
+            recorded=[]
+            def start(*args):
+                recorded.extend(args)
+                raise StopBeforeDocker()
+            lab.start=start
+            with self.assertRaises(StopBeforeDocker):lab.setup_elasticsearch()
+            config=dict(line.split(': ',1) for line in (lab.private/'es/elasticsearch.yml').read_text().splitlines())
+            for protocol in ['http','transport']:
+                prefix='xpack.security.'+protocol+'.ssl.'
+                self.assertEqual(config[prefix+'key'],'lab/tls.key')
+                self.assertEqual(config[prefix+'certificate'],'lab/tls.crt')
+                self.assertEqual(json.loads(config[prefix+'certificate_authorities']),['lab/ca.crt'])
+                for name in ['key','certificate','certificate_authorities']:
+                    self.assertNotIn('/run/lab',config[prefix+name])
+            self.assertIn('type=bind,source='+str(lab.private/'es')+',target=/usr/share/elasticsearch/config/lab,readonly',recorded[-1])
+            self.assertIn('ELASTIC_PASSWORD_FILE=/run/lab/bootstrap-password',recorded[-1])
+
     def test_private_file_permissions_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as temporary:
             path=Path(temporary)/'credential'

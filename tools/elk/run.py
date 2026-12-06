@@ -251,14 +251,16 @@ class Lab:
             'cluster.name: synthetic-incident-lab', 'node.name: es', 'network.host: 0.0.0.0', 'discovery.type: single-node',
             'node.store.allow_mmap: false', 'xpack.security.enabled: true', 'xpack.security.enrollment.enabled: false',
             'xpack.license.self_generated.type: basic', 'xpack.ml.enabled: false', 'ingest.geoip.downloader.enabled: false',
-            'xpack.security.http.ssl.enabled: true', 'xpack.security.http.ssl.key: /run/lab/tls.key',
-            'xpack.security.http.ssl.certificate: /run/lab/tls.crt', 'xpack.security.http.ssl.certificate_authorities: ["/run/lab/ca.crt"]',
+            'xpack.security.http.ssl.enabled: true', 'xpack.security.http.ssl.key: lab/tls.key',
+            'xpack.security.http.ssl.certificate: lab/tls.crt', 'xpack.security.http.ssl.certificate_authorities: ["lab/ca.crt"]',
             'xpack.security.transport.ssl.enabled: true', 'xpack.security.transport.ssl.verification_mode: certificate',
-            'xpack.security.transport.ssl.key: /run/lab/tls.key', 'xpack.security.transport.ssl.certificate: /run/lab/tls.crt',
-            'xpack.security.transport.ssl.certificate_authorities: ["/run/lab/ca.crt"]',
+            'xpack.security.transport.ssl.key: lab/tls.key', 'xpack.security.transport.ssl.certificate: lab/tls.crt',
+            'xpack.security.transport.ssl.certificate_authorities: ["lab/ca.crt"]',
         ])+'\n')
         self.es = self.start('es', 'elasticsearch', '2g', 1.5, 9200, [
             '-e', 'ELASTIC_PASSWORD_FILE=/run/lab/bootstrap-password', '-e', 'ES_JAVA_OPTS=-Xms512m -Xmx512m',
+            #9.5TLS entitlements permit config-relative resources only.
+            '--mount', f'type=bind,source={folder},target=/usr/share/elasticsearch/config/lab,readonly',
             '--mount', f'type=bind,source={folder/"elasticsearch.yml"},target=/usr/share/elasticsearch/config/elasticsearch.yml,readonly'])
         def ready():
             result = self.request(self.es, '/_cluster/health?wait_for_status=yellow&timeout=5s', expected=(200,503))
@@ -311,6 +313,12 @@ output { elasticsearch { hosts => ["https://es:9200"] user => "lab_writer" passw
             return True
         self.wait(ready, timeout=300)
 
+    def kibana_ready(self):
+        # Kibana's preboot HTTP server can return a plain-text503 before the
+        # status plugin is ready. This is a bounded retry, never a success.
+        response = self.request(self.kibana, '/api/status', expected=(200,503))
+        return isinstance(response, dict) and response.get('status',{}).get('overall',{}).get('level') == 'available'
+
     def setup_kibana(self):
         self.stage = 'start-TLS-Kibana'
         folder = self.private / 'kibana'
@@ -329,7 +337,7 @@ output { elasticsearch { hosts => ["https://es:9200"] user => "lab_writer" passw
         self.kibana = self.start('kibana', 'kibana', '1536m', 1.5, 5601, [
             '-e', 'NODE_OPTIONS=--max-old-space-size=768',
             '--mount', f'type=bind,source={folder/"kibana.yml"},target=/usr/share/kibana/config/kibana.yml,readonly'])
-        self.wait(lambda: self.request(self.kibana, '/api/status', expected=(200,503)).get('status',{}).get('overall',{}).get('level') == 'available', timeout=480)
+        self.wait(self.kibana_ready, timeout=480)
         self.request(self.kibana, '/api/saved_objects/_find?type=dashboard', auth=False, expected=(401,))
         self.checks['tlsVerified'] = self.checks['unauthenticatedRejected'] = True
         self.stage = 'create-actual-Kibana-dashboard-and-readonly-viewer'
