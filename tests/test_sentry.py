@@ -2,6 +2,8 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -37,6 +39,24 @@ class SentryBoundary(unittest.TestCase):
         for environment in ('invalid', 1, [None], ['=value'], ['DUP=1', 'DUP=2']):
             with self.assertRaises(RuntimeError): runner.configure_compose({'services': {'invalid': {'environment': environment}}, 'volumes': {}}, 'owner', 'access', 'secret')
         with self.assertRaises(RuntimeError): runner.configure_compose({'services': {}, 'volumes': {'invalid': {'external': 'true'}}}, 'owner', 'access', 'secret')
+
+    def test_runtime_cache_is_independent_of_private_home(self):
+        with mock.patch.dict(os.environ, {'PLAYWRIGHT_BROWSERS_PATH': '/untrusted/cache'}):
+            lab = runner.Rehearsal()
+            try:
+                self.assertEqual(lab.env['PLAYWRIGHT_BROWSERS_PATH'], str(ROOT / 'build/browser-cache'))
+                self.assertNotEqual(Path(lab.env['HOME']), ROOT)
+                self.assertFalse(lab.env['PLAYWRIGHT_BROWSERS_PATH'].startswith(lab.env['HOME']))
+            finally:
+                lab.log.close(); shutil.rmtree(lab.private)
+
+    def test_browser_diagnostics_accept_only_exact_fixed_enums(self):
+        lab = runner.Rehearsal.__new__(runner.Rehearsal); lab.stage = 'private-user-and-real-sdk-browser-triage'
+        for invalid in (b'SENTRY_BROWSER_FAILED arbitrary', b'SENTRY_BROWSER_FAILED tls-login private-token', b'prefix SENTRY_BROWSER_FAILED launch', b'SENTRY_BROWSER_FAILED launch\x1b[31m'):
+            lab.report_browser_failure(invalid)
+            self.assertEqual(lab.stage, 'private-user-and-real-sdk-browser-triage')
+        lab.report_browser_failure(b'private diagnostic content\nSENTRY_BROWSER_FAILED tls-login\n')
+        self.assertEqual(lab.stage, 'browser-tls-login')
 
     def test_exact_unit_disk_and_swap_gate(self):
         flags = {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave', 'sse4_1', 'sse4_2', 'popcnt', 'cx16', 'lahf_lm', 'abm'}
@@ -91,6 +111,7 @@ require('./tools/sentry/capture.cjs');
             self.assertEqual(result.returncode, 1)
             self.assertEqual(marker.read_text(), 'closed')
             self.assertNotIn(b'fixture context failure', result.stderr)
+            self.assertEqual(result.stderr.strip(), b'SENTRY_BROWSER_FAILED context')
 
     def test_bad_docker_metadata_does_not_skip_private_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:

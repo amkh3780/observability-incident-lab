@@ -6,6 +6,10 @@ const assert = require('node:assert/strict');
 const Sentry = require('@sentry/node');
 const {chromium} = require('playwright');
 const privateEvent = require('./privacy.cjs');
+const stages = new Set(['configuration', 'launch', 'identity', 'context', 'tls-login', 'fixture-setup', 'sdk-ingestion', 'grouping', 'backend-privacy', 'issues-screenshot', 'status-mutation', 'detail-screenshot', 'proof', 'cleanup']);
+let stage = 'configuration';
+let failedStage;
+function enter(value) { assert.ok(stages.has(value)); stage = value; }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function processStart(pid) {
@@ -50,11 +54,14 @@ async function emitSyntheticErrors(dsn, canary, base) {
   assert.ok(origin.protocol === 'https:' && ['localhost', '127.0.0.1'].includes(origin.hostname));
   assert.match(config.owner, /^sentry-[a-f0-9]{32}$/);
   const canary = crypto.randomBytes(24).toString('hex');
+  enter('launch');
   const server = await chromium.launchServer({headless: true, host: '127.0.0.1', args: ['--class=portfolio-' + config.owner]});
   let browser;
   try {
+    enter('identity');
     const browserProcess = server.process();
     fs.writeFileSync(path.join(config.runtime, 'browser-process.json'), JSON.stringify({pid: browserProcess.pid, starttime: processStart(browserProcess.pid), owner: config.owner}), {flag: 'wx', mode: 0o600});
+    enter('context');
     browser = await chromium.connect(server.wsEndpoint()); // Endpoint never persisted or logged.
     const context = await browser.newContext({viewport: {width: 1600, height: 1100}, deviceScaleFactor: 1});
     // Block telemetry, third-party assets and navigation outside this owned origin.
@@ -63,6 +70,7 @@ async function emitSyntheticErrors(dsn, canary, base) {
       catch (_) { return route.abort(); }
     });
     const page = await context.newPage();
+    enter('tls-login');
     await page.goto(config.base + '/auth/login/', {waitUntil: 'domcontentloaded', timeout: 60000});
     await page.locator('input[name="username"]').fill(config.email);
     await page.locator('input[name="password"]').fill(config.password);
@@ -77,6 +85,7 @@ async function emitSyntheticErrors(dsn, canary, base) {
       if (!response.ok()) throw Error('Private fixture API request failed');
       return response.json();
     }
+    enter('fixture-setup');
     let organizations = await api('organizations/');
     if (!organizations.length) organizations = [await api('organizations/', 'POST', {name: 'Synthetic incident lab', slug: 'incident-lab'})];
     const org = organizations[0].slug;
@@ -86,27 +95,36 @@ async function emitSyntheticErrors(dsn, canary, base) {
     const keys = await api(`projects/${org}/${project.slug}/keys/`);
     const key = keys.find(value => value.isActive);
     assert.ok(key?.dsn?.public);
+    enter('sdk-ingestion');
     await emitSyntheticErrors(key.dsn.public, canary, config.base);
+    enter('grouping');
     const issue = await until(async () => {
       const issues = await api(`projects/${org}/${project.slug}/issues/?query=environment%3Asynthetic-lab`);
       return issues.find(value => value.title.includes('Synthetic dependency unavailable') && Number(value.count) >= 3);
     });
+    enter('backend-privacy');
     const event = await api(`issues/${issue.id}/events/latest/`);
     assert.equal(JSON.stringify(event).includes(canary), false);
     assert.ok(JSON.stringify(event).includes('synthetic-worker.cjs'));
+    enter('issues-screenshot');
     await page.goto(config.base + `/organizations/${org}/issues/?project=${project.id}`, {waitUntil: 'domcontentloaded'});
     await page.getByText(/Synthetic dependency unavailable/).first().waitFor({timeout: 60000});
     await page.screenshot({path: path.join(output, 'sentry-issues.png'), fullPage: false});
+    enter('status-mutation');
     await api(`issues/${issue.id}/`, 'PUT', {status: 'resolved'});
     assert.equal((await api(`issues/${issue.id}/`)).status, 'resolved');
+    enter('detail-screenshot');
     await page.goto(config.base + `/organizations/${org}/issues/${issue.id}/?project=${project.id}`, {waitUntil: 'domcontentloaded'});
     await page.getByText(/Synthetic dependency unavailable/).first().waitFor({timeout: 60000});
     await page.getByText('Resolved', {exact: true}).first().waitFor({timeout: 60000});
     await page.screenshot({path: path.join(output, 'sentry-issue-detail.png'), fullPage: false});
+    enter('proof');
     fs.writeFileSync(path.join(config.runtime, 'proof.json'), JSON.stringify({syntheticEventIngested: true,
       privacyCanaryAbsent: true, issueSeenInUI: true, statusMutationVerified: true}), {flag: 'wx', mode: 0o600});
     await context.close();
-  } finally {
+  } catch (error) { failedStage = stage; throw error; }
+  finally {
+    enter('cleanup');
     // Independent cleanup paths: an SDK close failure must not skip Chromium.
     async function bounded(operation, milliseconds) {
       let timer;
@@ -123,4 +141,4 @@ async function emitSyntheticErrors(dsn, canary, base) {
     }
     // Keep private PID identity for independent group-absence verification.
   }
-})().catch(error => { console.error('Sentry capture assertion failed: ' + error.name + '; details are private.'); process.exitCode = 1; });
+})().catch(() => { console.error('SENTRY_BROWSER_FAILED ' + (failedStage || stage)); process.exitCode = 1; });

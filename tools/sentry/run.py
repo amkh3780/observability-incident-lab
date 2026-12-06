@@ -24,6 +24,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 GIB = 1024 ** 3
+BROWSER_STAGES = {'configuration', 'launch', 'identity', 'context', 'tls-login', 'fixture-setup', 'sdk-ingestion', 'grouping', 'backend-privacy', 'issues-screenshot', 'status-mutation', 'detail-screenshot', 'proof', 'cleanup'}
 OWNER_LABEL = 'io.incident-lab.owner'
 EXTERNAL_VOLUMES = {'sentry-clickhouse', 'sentry-data', 'sentry-kafka', 'sentry-postgres', 'sentry-redis', 'sentry-seaweedfs'}
 
@@ -116,7 +117,8 @@ class Rehearsal:
         self.env = {'PATH': os.environ['PATH'], 'LANG': 'C.UTF-8', 'CI': 'true', 'GITHUB_ACTIONS': 'true',
                     'HOME': str(self.private / 'home'), 'TMPDIR': str(self.private / 'tmp'),
                     'REPORT_SELF_HOSTED_ISSUES': '0', 'COMPOSE_PROJECT_NAME': self.project,
-                    'COMPOSE_PROFILES': 'errors-only', 'DOCKER_BUILDKIT': '1'}
+                    'COMPOSE_PROFILES': 'errors-only', 'DOCKER_BUILDKIT': '1',
+                    'PLAYWRIGHT_BROWSERS_PATH': str(ROOT / 'build/browser-cache')}
         for key in ('HOME', 'TMPDIR'):
             Path(self.env[key]).mkdir(mode=0o700)
 
@@ -136,8 +138,18 @@ class Rehearsal:
             raise
         self.log.write(out + err)
         self.log.flush()
+        if process.returncode != 0 and arguments[:2] == ['node', 'tools/sentry/capture.cjs']:
+            self.report_browser_failure(err)
         require(not check or process.returncode == 0, 'Command failed in ' + self.stage + '; diagnostics remain private')
         return subprocess.CompletedProcess(arguments, process.returncode, out, err)
+
+    def report_browser_failure(self, stderr):
+        # Never echo arbitrary browser stderr: extract only an exact fixed enum.
+        for line in stderr.splitlines():
+            match = re.fullmatch(rb'SENTRY_BROWSER_FAILED ([a-z-]+)', line)
+            if match and match[1].decode() in BROWSER_STAGES:
+                self.stage = 'browser-' + match[1].decode()
+                return
 
     def dc(self, *args, **kwargs):
         return self.command(['docker', 'compose', '--env-file', '.env', '-p', self.project, *args], cwd=self.stack, **kwargs)
@@ -151,6 +163,11 @@ class Rehearsal:
         swap_bytes = resource_gate(measured, memory, flags, shutil.disk_usage(ROOT).free)
         for tool in ('docker', 'openssl', 'certutil', 'node', 'sudo'):
             require(shutil.which(tool), 'Missing required executable ' + tool)
+        self.stage = 'preflight-browser-cache'
+        cache = ROOT / 'build/browser-cache'
+        require(cache.is_dir() and cache.resolve() == cache and not any(part.is_symlink() for part in [cache, *cache.parents]), 'Expected project-local browser cache missing or redirected')
+        self.command(['node', '-e', "const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');const binary=require('./tools/sentry/node_modules/playwright').chromium.executablePath();assert.ok(binary.startsWith(process.env.PLAYWRIGHT_BROWSERS_PATH+path.sep));fs.accessSync(binary,fs.constants.X_OK);"])
+        self.stage = 'preflight-docker-ownership'
         context = json.loads(self.command(['docker', 'context', 'inspect']).stdout)[0]
         require(context['Endpoints']['docker']['Host'].startswith('unix://'), 'Remote Docker is forbidden')
         require(not self.command(['docker', 'ps', '-aq']).stdout.strip(), 'Initial Docker containers must be empty')

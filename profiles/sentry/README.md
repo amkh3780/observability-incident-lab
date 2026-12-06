@@ -13,11 +13,17 @@ visible in Sentry's actual UI. Traces, profiles, replay, production capacity,
 notification delivery and service availability are outside its claims.
 
 ```sh
+export PLAYWRIGHT_BROWSERS_PATH="$(pwd)/build/browser-cache"
 npm ci --prefix tools/sentry --no-audit --no-fund
 tools/sentry/node_modules/.bin/playwright install --with-deps chromium
 # Only on a fresh disposable GitHub-hosted Linux runner:
 python3 tools/sentry/run.py --output build/sentry-evidence
 ```
+
+The installer and runtime use the same absolute `build/browser-cache` location.
+The runner sets it independently of its private HOME and verifies the installed
+Chromium executable before any expensive stack installation. The workflow must
+set this variable during Playwright installation as shown above.
 
 Requirements: Linux x86-64-v3/AVX2, Docker/Compose at the official minimum,
 Python/PyYAML, Node 22+, OpenSSL and `libnss3-tools`. The pinned installer's
