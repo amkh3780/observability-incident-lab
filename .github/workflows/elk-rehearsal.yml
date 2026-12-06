@@ -35,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libnss3-tools
-          npm ci --prefix tools/elk
+          npm ci --ignore-scripts --no-audit --no-fund --prefix tools/elk
           cd tools/elk
           npx playwright install --with-deps chromium
       - name: Run actual disposable incident scenario

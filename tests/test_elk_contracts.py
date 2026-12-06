@@ -1,0 +1,146 @@
+"""Offline failure/ownership/privacy contracts; actual ingestion is hosted proof."""
+from copy import deepcopy
+import importlib.util
+import io
+import json
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('elk_runner', ROOT/'tools/elk/run.py')
+elk = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(elk)
+
+
+class ElkPrivacyContracts(unittest.TestCase):
+    canaries = ['PRIVATE_CANARY_'+str(i) for i in range(7)]
+
+    def documents(self, phase):
+        # What the backend must actually return, not a local replacement for the
+        # Logstash filter. The hosted scenario tests these against real _source.
+        return [{
+            '@timestamp':'2026-12-06T12:00:00Z', 'event_id':e['event_id'], 'phase':phase,
+            'route':'/api/checkout','status':e['status'],'duration_ms':e['duration_ms'],'synthetic':True,
+            'message':'synthetic dependency unavailable' if e['status']==503 else 'synthetic request completed',
+        } for e in elk.synthetic_events(phase,self.canaries)]
+
+    def test_synthetic_incident_and_recovery_contract(self):
+        for phase, errors in elk.PHASES:
+            with self.subTest(phase=phase):
+                inputs = elk.synthetic_events(phase,self.canaries)
+                self.assertEqual(len(inputs),40)
+                self.assertEqual(len({e['event_id'] for e in inputs}),40)
+                for canary in self.canaries:
+                    self.assertIn(canary,json.dumps(inputs))
+                self.assertEqual(elk.check_documents(self.documents(phase),phase,self.canaries),errors)
+
+    def test_real_backend_checker_rejects_leaks_and_incorrect_counts(self):
+        mutations = [
+            lambda d: d.pop(),
+            lambda d: d.append(deepcopy(d[0])),
+            lambda d: d[0].update(headers={'authorization':'Bearer '+self.canaries[2]}),
+            lambda d: d[0].update(message=self.canaries[1]),
+            lambda d: d[0].update(route='/api/checkout?secret='+self.canaries[0]),
+            lambda d: d[0].update(phase='wrong'),
+            lambda d: d[0].update(status=503),
+            lambda d: d[0].update(duration_ms=1234),
+            lambda d: d[0].update(event_id=d[1]['event_id']),
+            lambda d: d[0].update(synthetic=False),
+        ]
+        for mutate in mutations:
+            docs=self.documents('baseline');mutate(docs)
+            with self.subTest(mutation=mutate),self.assertRaises(RuntimeError):
+                elk.check_documents(docs,'baseline',self.canaries)
+
+    def test_private_file_permissions_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'credential'
+            elk.private_file(path,'synthetic')
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+            with self.assertRaises(FileExistsError):elk.private_file(path,'replacement')
+            target=Path(temporary)/'target';target.write_text('owned by someone else')
+            link=Path(temporary)/'link';link.symlink_to(target)
+            with self.assertRaises(FileExistsError):elk.private_file(link,'replacement')
+            self.assertEqual(target.read_text(),'owned by someone else')
+
+
+class ElkCleanupContracts(unittest.TestCase):
+    def lab(self, temporary):
+        lab=object.__new__(elk.Lab)
+        lab.name='elk-0123456789ab';lab.stage='test';lab.private=Path(temporary)/'private';lab.private.mkdir(mode=0o700)
+        (lab.private/'credential').write_text('PRIVATE_CANARY')
+        lab.log=io.BytesIO();lab.introduced_images=[]
+        lab.cleanup_browsers=lambda:True
+        return lab
+
+    def test_container_query_failure_does_not_skip_private_or_other_cleanup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            lab=self.lab(temporary);commands=[]
+            def docker(*args,**kwargs):
+                commands.append(args)
+                if args[:2]==('ps','-a'):raise subprocess.TimeoutExpired('docker',120)
+                return subprocess.CompletedProcess(args,0,b'',b'')
+            lab.docker=docker
+            result=lab.cleanup()
+            self.assertFalse(result['containersAbsent'])
+            self.assertTrue(result['privateRuntimeRemoved'])
+            self.assertTrue(result['networkAbsent'])
+            self.assertTrue(result['volumesAbsent'])
+            self.assertTrue(any(c[:2]==('network','ls') for c in commands))
+            self.assertTrue(any(c[:2]==('volume','ls') for c in commands))
+            self.assertFalse(lab.private.exists())
+
+    def test_foreign_label_never_deleted_and_other_cleanup_continues(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            lab=self.lab(temporary);commands=[]
+            def docker(*args,**kwargs):
+                commands.append(args)
+                raw=b''
+                if args[:2]==('ps','-a'):raw=b'foreign\n'
+                elif args[:2]==('container','inspect'):raw=json.dumps([{'Config':{'Labels':{elk.LABEL:'another-owner'}}}]).encode()
+                return subprocess.CompletedProcess(args,0,raw,b'')
+            lab.docker=docker
+            result=lab.cleanup()
+            self.assertFalse(result['containersAbsent'])
+            self.assertTrue(result['privateRuntimeRemoved'])
+            self.assertFalse(any(c[:1]==('rm',) for c in commands))
+
+    def test_log_close_failure_still_removes_credentials(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            lab=self.lab(temporary)
+            class BrokenLog:
+                def close(self): raise OSError('synthetic disk failure')
+            lab.log=BrokenLog()
+            lab.docker=lambda *args,**kwargs:subprocess.CompletedProcess(args,0,b'',b'')
+            result=lab.cleanup()
+            self.assertTrue(result['privateRuntimeRemoved'])
+            self.assertFalse(result['containersAbsent'])
+
+    def test_failed_image_probe_never_assumes_new_image_ownership(self):
+        lab=object.__new__(elk.Lab)
+        lab.stage='test';lab.lock={'images':{'elasticsearch':'docker.elastic.co/elasticsearch/elasticsearch:9.5.7@sha256:'+'1'*64}}
+        lab.introduced_images=[]
+        lab.docker=lambda *args,**kwargs:subprocess.CompletedProcess(args,1,b'',b'Cannot connect to Docker daemon')
+        with self.assertRaisesRegex(RuntimeError,'Image ownership probe failed'):
+            lab.prepare()
+        self.assertEqual(lab.introduced_images,[])
+
+    def test_only_new_exact_image_refs_removed_without_force(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            lab=self.lab(temporary);commands=[]
+            image='docker.elastic.co/elasticsearch/elasticsearch:9.5.7@sha256:'+'1'*64
+            lab.introduced_images=[image]
+            def docker(*args,**kwargs):
+                commands.append(args)
+                return subprocess.CompletedProcess(args,0,b'',b'')
+            lab.docker=docker;result=lab.cleanup()
+            self.assertTrue(result['imagesAbsent'])
+            self.assertIn(('image','rm',image),commands)
+            self.assertFalse(any('prune' in c or '--force' in c for c in commands))
+
+
+if __name__=='__main__':unittest.main()
