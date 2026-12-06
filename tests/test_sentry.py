@@ -218,6 +218,51 @@ console.log(JSON.stringify(diagnostic));
             self.assertIsNone(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC ' + json.dumps(bad).encode()))
         self.assertIsNone(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC ' + json.dumps({**diagnostic, 'url': 'private-canary'}).encode()))
 
+    def test_legitimate_required_setup_skips_disk_fields_and_verifies_saved_options(self):
+        program = r"""
+const assert=require('node:assert/strict');
+const {setupPayload,verifySetup}=require('./tools/sentry/setup.cjs');
+const base='https://localhost:12345',email='fixture@example.invalid';
+const options=Object.fromEntries(['system.admin-email','beacon.anonymous','beacon.record_cpu_ram_usage','auth.allow-registration'].map(key=>[key,{value:null,field:{disabled:false}}]));
+options['system.url-prefix']={value:base,field:{disabled:true}};
+options['private-unrelated-option']={value:'private-canary',field:{disabled:false}};
+const payload=setupPayload(options,base,email);
+assert.deepEqual(payload,{'system.admin-email':email,'beacon.anonymous':true,'beacon.record_cpu_ram_usage':false,'auth.allow-registration':false});
+assert.ok(!('sentry:version-configured' in payload));
+assert.ok(!('system.url-prefix' in payload));
+for(const[key,value]of Object.entries(payload))options[key].value=value;
+verifySetup(options,payload,base);
+options['beacon.record_cpu_ram_usage'].value=true;
+assert.throws(()=>verifySetup(options,payload,base));
+options['system.url-prefix'].value='https://foreign.invalid';
+assert.throws(()=>setupPayload(options,base,email));
+console.log('SUPPORTED_SETUP_CONTRACT_PASS');
+"""
+        result = subprocess.run(['node', '-e', program], cwd=ROOT, capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), b'SUPPORTED_SETUP_CONTRACT_PASS')
+
+    def test_navigation_diagnostics_keep_only_known_classes_and_counts(self):
+        program = r"""
+const assert=require('node:assert/strict');
+const {failureDiagnostic,pathClass}=require('./tools/sentry/diagnostics.cjs');
+assert.equal(pathClass('https://localhost:12345/organizations/private-canary/issues/'),'organization-issues');
+assert.equal(pathClass('https://localhost:12345/organizations/private-canary/issues/123/'),'issue-detail');
+assert.equal(pathClass('https://localhost:12345/organizations/private-canary/onboarding/'),'onboarding');
+assert.equal(pathClass('https://localhost:12345/500/'),'error');
+const state={originMatches:true,blockedNavigationCount:1,blockedResourceCount:2,pathClass:'organization-issues',apiRouteKind:'setup-options',apiStatus:200,resourceFailures:{script:3,'private-canary':8},networkFailures:{ERR_ABORTED:2,'private-canary':8}};
+const diagnostic=failureDiagnostic('issues-title',{name:'TimeoutError',message:'private-canary'}, {name:1,adminEmail:1,urlPrefix:0,terms:0},200,state);
+assert.ok(!JSON.stringify(diagnostic).includes('private-canary'));
+console.log(JSON.stringify(diagnostic));
+"""
+        result = subprocess.run(['node', '-e', program], cwd=ROOT, capture_output=True, check=True)
+        diagnostic = json.loads(result.stdout)
+        self.assertTrue(diagnostic['originMatches']); self.assertEqual(diagnostic['blockedNavigationCount'], 1)
+        self.assertEqual(diagnostic['resourceFailures']['script'], 3)
+        self.assertEqual(diagnostic['networkFailures']['ERR_ABORTED'], 2)
+        self.assertEqual(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC ' + result.stdout), diagnostic)
+        for field,value in (('originMatches','private-canary'),('blockedNavigationCount',True),('resourceFailures',{**diagnostic['resourceFailures'],'private-canary':1}),('networkFailures',{**diagnostic['networkFailures'],'ERR_ABORTED':-1})):
+            self.assertIsNone(runner.browser_diagnostic(b'SENTRY_BROWSER_DIAGNOSTIC '+json.dumps({**diagnostic,field:value}).encode()))
+
     def test_exact_unit_disk_and_swap_gate(self):
         flags = {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave', 'sse4_1', 'sse4_2', 'popcnt', 'cx16', 'lahf_lm', 'abm'}
         measured = {'cpuCount': 4, 'memAvailableMiB': 9000}

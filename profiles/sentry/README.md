@@ -132,3 +132,18 @@ Browser failure diagnostics contain fixed login/API stage names, exception and
 recognized network-code enums, HTTP status numbers, URL path classes and total/
 visible form-field counts only. No field values, page text/HTML, raw errors,
 URLs or failure screenshots are saved or published.
+
+The fresh installation is completed through the same authenticated required-
+options endpoint used by Sentry's official InstallWizard. The lab records a
+synthetic administrator contact, preserves the disk-configured TLS URL, disables
+registration and CPU/RAM collection preferences, and chooses anonymous beacon
+metadata while the global `SENTRY_BEACON=False` still prevents beacon sending.
+It verifies the saved option values and reloads the genuine page to assert only
+`window.__initialData.needsUpgrade === false`. It never writes the configured-
+version flag directly or suppresses the frontend wizard. The supported PUT's
+empty HTTP200 response is handled only for this exact endpoint.
+
+Each screenshot navigation records its own HTTP status and fixed path class.
+Failure diagnostics additionally report an origin-match boolean, blocked
+navigation/resource counts and allowlisted resource/network failure counts;
+unknown resource names, paths, IDs and error text cannot enter these records.
