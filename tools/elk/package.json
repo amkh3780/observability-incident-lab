@@ -1,0 +1,8 @@
+{
+  "name": "elk-incident-evidence",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Actual authenticated TLS Kibana browser evidence in an isolated synthetic lab",
+  "engines": {"node": ">=22"},
+  "dependencies": {"playwright": "1.58.2"}
+}

@@ -1,0 +1,135 @@
+{
+  "title": "Synthetic incident investigation",
+  "description": "120 synthetic requests across baseline, error burst and recovery. Functional pipeline proof, not an availability or capacity measurement.",
+  "panels": [
+    {
+      "grid": {
+        "x": 0,
+        "y": 0,
+        "w": 16,
+        "h": 6
+      },
+      "type": "vis",
+      "config": {
+        "type": "metric",
+        "title": "Indexed synthetic requests",
+        "data_source": {
+          "type": "esql",
+          "query": "FROM incident-lab | STATS requests = COUNT(*)"
+        },
+        "metrics": [
+          {
+            "type": "primary",
+            "column": "requests"
+          }
+        ]
+      }
+    },
+    {
+      "grid": {
+        "x": 16,
+        "y": 0,
+        "w": 16,
+        "h": 6
+      },
+      "type": "vis",
+      "config": {
+        "type": "metric",
+        "title": "Synthetic 503 errors",
+        "data_source": {
+          "type": "esql",
+          "query": "FROM incident-lab | WHERE status >= 500 | STATS errors = COUNT(*)"
+        },
+        "metrics": [
+          {
+            "type": "primary",
+            "column": "errors"
+          }
+        ]
+      }
+    },
+    {
+      "grid": {
+        "x": 32,
+        "y": 0,
+        "w": 16,
+        "h": 6
+      },
+      "type": "vis",
+      "config": {
+        "type": "metric",
+        "title": "Completed scenario phases",
+        "data_source": {
+          "type": "esql",
+          "query": "FROM incident-lab | STATS phases = COUNT_DISTINCT(phase)"
+        },
+        "metrics": [
+          {
+            "type": "primary",
+            "column": "phases"
+          }
+        ]
+      }
+    },
+    {
+      "grid": {
+        "x": 0,
+        "y": 6,
+        "w": 24,
+        "h": 13
+      },
+      "type": "vis",
+      "config": {
+        "type": "xy",
+        "title": "Observed request count by phase",
+        "layers": [
+          {
+            "type": "bar",
+            "data_source": {
+              "type": "esql",
+              "query": "FROM incident-lab | STATS requests = COUNT(*) BY phase | SORT phase"
+            },
+            "x": {
+              "column": "phase"
+            },
+            "y": [
+              {
+                "column": "requests"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "grid": {
+        "x": 24,
+        "y": 6,
+        "w": 24,
+        "h": 13
+      },
+      "type": "vis",
+      "config": {
+        "type": "xy",
+        "title": "Observed synthetic error rate by phase (%)",
+        "layers": [
+          {
+            "type": "bar",
+            "data_source": {
+              "type": "esql",
+              "query": "FROM incident-lab | EVAL failed = CASE(status >= 500, 1.0, 0.0) | STATS error_pct = AVG(failed) BY phase | EVAL error_pct = error_pct * 100.0 | SORT phase"
+            },
+            "x": {
+              "column": "phase"
+            },
+            "y": [
+              {
+                "column": "error_pct"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
