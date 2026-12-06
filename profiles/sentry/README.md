@@ -56,6 +56,10 @@ The native project bootstrap must include the expected accessible project.
 Organization-feed diagnostics remain separate from background project polling;
 ordering is explicitly by date. A single bounded re-navigation retries the
 original filters if the first visible-message wait times out.
+First-use coachmarks and the issue-detail welcome dialog are dismissed through
+their real **Got It** and **Maybe later** buttons. The capture waits for them to
+disappear and repeats the visible message/status assertions before saving each
+original PNG; it never hides DOM elements or edits screenshot pixels.
 
 ```sh
 export PLAYWRIGHT_BROWSERS_PATH="$(pwd)/build/browser-cache"

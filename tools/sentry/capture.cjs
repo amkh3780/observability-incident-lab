@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const Sentry = require('@sentry/node');
 const {chromium} = require('playwright');
 const {setupPayload, verifySetup} = require('./setup.cjs');
+const {dismissFirstUse} = require('./overlays.cjs');
 const privateEvent = require('./privacy.cjs');
 const {stages, networkCode, resourceKinds, pathClass, ownedApiKind, feedRecord, projectsBootstrap, jsKinds, failureDiagnostic} = require('./diagnostics.cjs');
 let stage = 'configuration';
@@ -234,6 +235,8 @@ async function emitSyntheticErrors(dsn, canary, base) {
       await page.getByText(/Synthetic dependency unavailable/).first().waitFor({timeout: 60000});
     }
     enter('issues-screenshot');
+    await dismissFirstUse(page, 'issues');
+    await page.getByText(/Synthetic dependency unavailable/).first().waitFor({state: 'visible', timeout: 10000});
     await page.screenshot({path: path.join(output, 'sentry-issues.png'), fullPage: false});
     enter('status-mutation');
     await api(`issues/${issue.id}/`, 'PUT', {status: 'resolved'});
@@ -248,6 +251,9 @@ async function emitSyntheticErrors(dsn, canary, base) {
     enter('detail-status');
     await page.getByText('Resolved', {exact: true}).first().waitFor({timeout: 60000});
     enter('detail-screenshot');
+    await dismissFirstUse(page, 'detail');
+    await page.getByText(/Synthetic dependency unavailable/).first().waitFor({state: 'visible', timeout: 10000});
+    await page.getByText('Resolved', {exact: true}).first().waitFor({state: 'visible', timeout: 10000});
     await page.screenshot({path: path.join(output, 'sentry-issue-detail.png'), fullPage: false});
     enter('proof');
     fs.writeFileSync(path.join(config.runtime, 'proof.json'), JSON.stringify({syntheticEventIngested: true,
