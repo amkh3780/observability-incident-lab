@@ -163,6 +163,40 @@ def classify_private_logs(raw):
     return sorted(name for name, pattern in rules.items() if re.search(pattern, value)) or ['no-recognized-error']
 
 
+def inventory_summary(containers, volumes, declared, project, owner):
+    """Only counts, booleans and pinned service enums may leave inventory checks."""
+    require(isinstance(containers, list) and len(containers) <= 80 and isinstance(volumes, list) and len(volumes) <= 256, 'Unexpected inventory bound')
+    container_groups, volume_groups, references = {}, {}, {}
+    unexpected_containers = unexpected_volumes = 0
+    for entry in containers:
+        require(isinstance(entry, dict), 'Unexpected container inventory shape')
+        labels = entry.get('Config', {}).get('Labels') or {}
+        same_project, same_owner = labels.get('com.docker.compose.project') == project, labels.get(OWNER_LABEL) == owner
+        service = labels.get('com.docker.compose.service')
+        known = service in KNOWN_SERVICES
+        owned = same_project and same_owner and known
+        unexpected_containers += not owned
+        service_enum = service if known else 'unknown-service'
+        key = (service_enum, same_project, same_owner, labels.get('com.docker.compose.oneoff') in ('True', 'true'))
+        container_groups[key] = container_groups.get(key, 0) + 1
+        if owned:
+            for mount in entry.get('Mounts', []):
+                if mount.get('Type') == 'volume' and isinstance(mount.get('Name'), str):
+                    references.setdefault(mount['Name'], set()).add(service)
+    for entry in volumes:
+        require(isinstance(entry, dict) and isinstance(entry.get('Name'), str), 'Unexpected volume inventory shape')
+        name, labels = entry['Name'], entry.get('Labels') or {}
+        is_declared, same_owner = name in declared, labels.get(OWNER_LABEL) == owner
+        unexpected_volumes += not (is_declared and same_owner)
+        key = (is_declared, same_owner, labels.get('com.docker.compose.project') == project,
+               bool(re.fullmatch(r'[0-9a-f]{64}', name)), tuple(sorted(references.get(name, set()))))
+        volume_groups[key] = volume_groups.get(key, 0) + 1
+    return {'containerCount': len(containers), 'volumeCount': len(volumes),
+            'unexpectedContainerCount': unexpected_containers, 'unexpectedVolumeCount': unexpected_volumes,
+            'containerGroups': [{'service': key[0], 'projectMatches': key[1], 'ownerMatches': key[2], 'oneOff': key[3], 'count': count} for key, count in sorted(container_groups.items())],
+            'volumeGroups': [{'declared': key[0], 'ownerMatches': key[1], 'projectMatches': key[2], 'anonymousNameShape': key[3], 'referencingServices': list(key[4]), 'count': count} for key, count in sorted(volume_groups.items())]}
+
+
 def browser_identity(pid):
     raw = Path(f'/proc/{pid}/stat').read_text()
     fields = raw[raw.rfind(')') + 2:].split()
@@ -329,14 +363,23 @@ class Rehearsal:
 
     def verify_inventory(self):
         """Detect undeclared upstream leftovers without ever deleting foreigners."""
-        ids = self.command(['docker', 'ps', '-aq']).stdout.decode().split()
-        if ids:
-            entries = json.loads(self.command(['docker', 'inspect', *ids]).stdout)
-            require(all((entry.get('Config', {}).get('Labels') or {}).get('com.docker.compose.project') == self.project for entry in entries), 'Unexpected unowned container created')
-        names = self.command(['docker', 'volume', 'ls', '-q']).stdout.decode().split()
-        if names:
-            entries = json.loads(self.command(['docker', 'volume', 'inspect', *names]).stdout)
-            require(all(entry.get('Name') in self.volumes and (entry.get('Labels') or {}).get(OWNER_LABEL) == self.owner for entry in entries), 'Unexpected unowned volume created')
+        self.stage = 'verify-resource-inventory'
+        print('SENTRY_STAGE ' + self.stage, flush=True)
+        try:
+            ids = self.command(['docker', 'ps', '-aq'], timeout=20).stdout.decode().split()
+            require(len(ids) <= 80 and all(re.fullmatch(r'[0-9a-f]{12,64}', item) for item in ids), 'Unexpected container inventory')
+            containers = json.loads(self.command(['docker', 'inspect', *ids], timeout=30).stdout) if ids else []
+            names = self.command(['docker', 'volume', 'ls', '-q'], timeout=20).stdout.decode().split()
+            require(len(names) <= 256, 'Unexpected volume inventory')
+            volumes = json.loads(self.command(['docker', 'volume', 'inspect', *names], timeout=30).stdout) if names else []
+            summary = inventory_summary(containers, volumes, self.volumes, self.project, self.owner)
+            print('SENTRY_INVENTORY_DIAGNOSTIC ' + json.dumps(summary, sort_keys=True), flush=True)
+            require(summary['containerCount'] > 0 and summary['volumeCount'] > 0, 'Expected running stack inventory absent')
+            require(summary['unexpectedContainerCount'] == 0, 'Unexpected unowned container created')
+            require(summary['unexpectedVolumeCount'] == 0, 'Unexpected unowned volume created')
+        except Exception:
+            print('SENTRY_INVENTORY_DIAGNOSTIC inspection-rejected', flush=True)
+            raise
 
     def private_container_log_tail(self, identifier):
         # Limit the *CLI child's* output file to 64 KiB, not only the number of

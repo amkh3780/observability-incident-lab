@@ -121,6 +121,48 @@ class SentryBoundary(unittest.TestCase):
             self.assertEqual(original['services']['nginx']['image'], 'nginx:1.31.8-alpine')
         with self.assertRaises(RuntimeError): runner.apply_nginx_override({'services': {'nginx': {'image': 'nginx:unexpected'}}}, override)
 
+    def test_inventory_anonymous_owned_mount_is_diagnosed_but_rejected(self):
+        anonymous = 'b' * 64
+        container = self.diagnostic_fixture()
+        container['Mounts'] = [{'Type': 'volume', 'Name': anonymous, 'Destination': '/private-canary/path'}]
+        volumes = [{'Name': 'declared-fixture', 'Labels': {runner.OWNER_LABEL: 'fixture-owner'}}, {'Name': anonymous, 'Labels': {}}]
+        summary = runner.inventory_summary([container], volumes, {'declared-fixture'}, 'fixture-project', 'fixture-owner')
+        self.assertEqual(summary['unexpectedContainerCount'], 0)
+        self.assertEqual(summary['unexpectedVolumeCount'], 1)
+        undeclared = next(group for group in summary['volumeGroups'] if not group['declared'])
+        self.assertTrue(undeclared['anonymousNameShape']); self.assertFalse(undeclared['ownerMatches'])
+        self.assertEqual(undeclared['referencingServices'], ['nginx'])
+        public = json.dumps(summary)
+        for private in (anonymous, '/private-canary/path', 'declared-fixture', 'fixture-owner', 'fixture-project'):
+            self.assertNotIn(private, public)
+
+    def test_inventory_foreign_labels_do_not_authorize_mount_ownership(self):
+        container = self.diagnostic_fixture(owner='foreign-private-canary')
+        container['Config']['Labels']['com.docker.compose.service'] = 'private-canary-service'
+        container['Mounts'] = [{'Type': 'volume', 'Name': 'private-canary-volume'}]
+        summary = runner.inventory_summary([container], [{'Name': 'private-canary-volume', 'Labels': {}}], set(), 'fixture-project', 'fixture-owner')
+        self.assertEqual(summary['unexpectedContainerCount'], 1)
+        self.assertEqual(summary['containerGroups'][0]['service'], 'unknown-service')
+        self.assertEqual(summary['volumeGroups'][0]['referencingServices'], [])
+        self.assertNotIn('private-canary', json.dumps(summary))
+
+    def test_verify_inventory_sets_distinct_stage_and_keeps_strict_rejection(self):
+        lab = runner.Rehearsal.__new__(runner.Rehearsal)
+        lab.owner = 'fixture-owner'; lab.project = 'fixture-project'; lab.volumes = set()
+        entry = self.diagnostic_fixture(); entry['Mounts'] = []
+        def command(args, **kwargs):
+            if args[1] == 'ps': data = ('a' * 12).encode()
+            elif args[1] == 'inspect': data = json.dumps([entry]).encode()
+            elif args[2] == 'ls': data = b'private-canary-volume'
+            else: data = json.dumps([{'Name': 'private-canary-volume', 'Labels': {}}]).encode()
+            return subprocess.CompletedProcess(args, 0, data, b'')
+        lab.command = command; output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(RuntimeError): lab.verify_inventory()
+        self.assertEqual(lab.stage, 'verify-resource-inventory')
+        self.assertIn('"unexpectedVolumeCount": 1', output.getvalue())
+        self.assertNotIn('private-canary', output.getvalue())
+
     def test_exact_unit_disk_and_swap_gate(self):
         flags = {'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe', 'xsave', 'sse4_1', 'sse4_2', 'popcnt', 'cx16', 'lahf_lm', 'abm'}
         measured = {'cpuCount': 4, 'memAvailableMiB': 9000}
