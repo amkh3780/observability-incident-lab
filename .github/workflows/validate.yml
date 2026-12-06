@@ -41,3 +41,14 @@ jobs:
           if [ -d tests ]; then
             python3 -m unittest discover -s tests -p 'test_*.py' -v
           fi
+      - name: Verify published original evidence bundles when present
+        run: |
+          for profile in elk sentry; do
+            evidence="docs/evidence/$profile"
+            if [ -f "$evidence/summary.json" ]; then
+              python3 tools/security/check_evidence.py --profile "$profile" --directory "$evidence"
+              source_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sourceRevision"])' "$evidence/summary.json")
+              git cat-file -e "${source_sha}^{commit}"
+              git merge-base --is-ancestor "$source_sha" HEAD
+            fi
+          done
