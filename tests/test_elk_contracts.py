@@ -101,6 +101,46 @@ class ElkPrivacyContracts(unittest.TestCase):
             self.assertEqual(target.read_text(),'owned by someone else')
 
 
+class ElkDiagnosticContracts(unittest.TestCase):
+    def test_only_owned_capture_and_exact_closed_markers_are_public(self):
+        marker=b'ELK_CAPTURE_FAILURE stage=browser-launch kind=missing-browser'
+        self.assertEqual(elk.capture_diagnostic(['node','tools/elk/capture.cjs','private-config','private-identity'], marker),
+                         {'stage':'browser-launch','kind':'missing-browser'})
+        for command, output in [
+            (['docker','logs'],marker),
+            (['node','another-script.cjs'],marker),
+            (['node','tools/elk/capture.cjs'],marker+b' PRIVATE_CANARY'),
+            (['node','tools/elk/capture.cjs'],b'ELK_CAPTURE_FAILURE stage=PRIVATE_CANARY kind=error'),
+            (['node','tools/elk/capture.cjs'],b'ELK_CAPTURE_FAILURE stage=browser-launch kind=private-secret'),
+        ]:
+            with self.subTest(command=command,output=output):
+                self.assertIsNone(elk.capture_diagnostic(command,output))
+
+    def test_actual_node_classifier_never_emits_private_error_content(self):
+        script = """
+const {failureMarker} = require('./tools/elk/diagnostics.cjs');
+const privateText = 'PRIVATE_CANARY_DO_NOT_PUBLISH';
+const examples = [
+  new Error("Executable doesn't exist at /private/"+privateText),
+  new Error('net::ERR_CERT_AUTHORITY_INVALID '+privateText),
+  Object.assign(new Error(privateText), {name:'TimeoutError'}),
+  Object.assign(new Error(privateText), {name:privateText}),
+];
+console.log(JSON.stringify(examples.map(error => failureMarker('browser-launch',error))));
+console.log(failureMarker(privateText,new Error(privateText)));
+"""
+        result=subprocess.run(['node','-e',script],cwd=ROOT,text=True,capture_output=True,check=True)
+        self.assertNotIn('PRIVATE_CANARY',result.stdout+result.stderr)
+        markers=json.loads(result.stdout.splitlines()[0])
+        self.assertEqual(markers,[
+            'ELK_CAPTURE_FAILURE stage=browser-launch kind=missing-browser',
+            'ELK_CAPTURE_FAILURE stage=browser-launch kind=certificate-trust',
+            'ELK_CAPTURE_FAILURE stage=browser-launch kind=timeout',
+            'ELK_CAPTURE_FAILURE stage=browser-launch kind=error',
+        ])
+        self.assertEqual(result.stdout.splitlines()[1], 'ELK_CAPTURE_FAILURE stage=configuration kind=error')
+
+
 class ElkCleanupContracts(unittest.TestCase):
     def lab(self, temporary):
         lab=object.__new__(elk.Lab)

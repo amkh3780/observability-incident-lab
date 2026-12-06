@@ -14,6 +14,7 @@ this profile concurrently with the Sentry profile on a small host.
 
 ```sh
 # OpenSSL and certutil (Ubuntu: libnss3-tools) must be installed.
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/build/browser-cache"
 npm ci --ignore-scripts --no-audit --no-fund --prefix tools/elk
 PLAYWRIGHT_BROWSERS_PATH="$PWD/build/browsers" npm exec --prefix tools/elk -- playwright install --with-deps chromium
 PLAYWRIGHT_BROWSERS_PATH="$PWD/build/browsers" python3 tools/elk/run.py --output build/elk-evidence
