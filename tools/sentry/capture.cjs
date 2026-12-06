@@ -72,7 +72,7 @@ async function emitSyntheticErrors(dsn, canary, base) {
     const page = await context.newPage();
     enter('tls-login');
     await page.goto(config.base + '/auth/login/', {waitUntil: 'domcontentloaded', timeout: 60000});
-    await page.locator('input[name="username"]').fill(config.email);
+    await page.locator('input[name="email"], input[name="username"]').fill(config.email);
     await page.locator('input[name="password"]').fill(config.password);
     await page.locator('button[type="submit"], input[type="submit"]').first().click();
     await page.waitForURL(url => !url.pathname.includes('/auth/login'), {timeout: 60000});
