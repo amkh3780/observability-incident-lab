@@ -52,3 +52,8 @@ jobs:
               git merge-base --is-ancestor "$source_sha" HEAD
             fi
           done
+      - name: Verify the reviewed local browser evidence when present
+        run: |
+          if [ -f docs/evidence/replay/summary.json ]; then
+            python3 tools/security/check_replay_evidence.py docs/evidence/replay
+          fi

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkout Incident Rehearsal</title>
+<link rel="stylesheet" href="/fixture.css">
+<main>
+  <header>
+    <p>OBSERVABILITY INCIDENT LAB</p>
+    <h1>Checkout incident rehearsal</h1>
+    <p>OpenReplay offline capture and Sentry browser SDK · Synthetic data · Loopback only</p>
+  </header>
+  <div class="columns">
+    <section>
+      <h2>Checkout exercise</h2>
+      <div class="controls">
+        <button id="start">Start offline capture</button>
+        <label for="reference">Private fixture input</label>
+        <input id="reference" type="password" autocomplete="off" data-openreplay-masked>
+        <button id="outage" disabled>Fail dependency twice</button>
+        <button id="recover" disabled>Restore dependency</button>
+        <button id="retry" disabled>Retry a committed write</button>
+        <button id="finish" disabled>Verify capture and stop</button>
+      </div>
+      <p class="status" id="status" aria-live="polite">Ready for synthetic capture</p>
+    </section>
+    <section>
+      <h2>Correlated timeline</h2>
+      <p id="case"></p>
+      <ol id="timeline" aria-label="Observed steps"></ol>
+      <p id="proof" aria-live="polite"></p>
+    </section>
+  </div>
+</main>
+<script src="/app.js" type="module"></script>
+</html>
