@@ -2,9 +2,9 @@
 
 [![Static security validation](https://github.com/amkh3780/observability-incident-lab/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/amkh3780/observability-incident-lab/actions/workflows/validate.yml)
 
-Two independent, disposable incident-response labs: authenticated Elastic Stack log investigations and official self-hosted Sentry error triage. The data is synthetic; dashboard captures come from actual application UIs.
+Disposable incident-response exercises for authenticated Elastic Stack log investigations and official self-hosted Sentry error triage, and local browser telemetry with OpenReplay and Sentry. The data is synthetic; dashboard captures come from actual application UIs.
 
-[Evidence gallery](docs/evidence/README.md) · [Design boundaries](docs/design.md) · [ELK profile](profiles/elk/README.md) · [Sentry profile](profiles/sentry/README.md)
+[Evidence gallery](docs/evidence/README.md) · [Design boundaries](docs/design.md) · [ELK profile](profiles/elk/README.md) · [Sentry profile](profiles/sentry/README.md) · [Local OpenReplay profile](profiles/replay/README.md)
 
 ## What the lab exercises
 
@@ -12,6 +12,7 @@ Two independent, disposable incident-response labs: authenticated Elastic Stack 
 | --- | --- | --- |
 | Elastic Stack 9.5.7 | 40 baseline requests → 40 burst requests including 20 synthetic 503 errors → 40 recovered requests | Three native Kibana dashboard captures; exact per-phase backend counts and redaction checks |
 | Sentry 26.11.0, errors-only | Three synthetic SDK exceptions with an explicit shared fingerprint → grouped issue → resolved issue | Actual issue list and resolved issue detail; SDK and stored-event privacy checks |
+| Local OpenReplay and Sentry SDKs | Checkout outage → recovery → retry after a committed response is lost | Verified SDK payloads, original browser images and walkthrough |
 
 These are functional investigations. Synthetic durations and error rates do not measure production capacity, availability, or an optimization speedup. Errors-only excludes tracing, profiling and session replay. ELK images are pinned by digest; Sentry installer source is pinned by commit and archive SHA256, with separately digest-pinned Nginx 1.31.10 and Relay 26.11.0 overrides; the other upstream image release tags remain mutable.
 
@@ -36,6 +37,8 @@ gh workflow run sentry-rehearsal.yml --repo amkh3780/observability-incident-lab 
 ```
 
 For resource requirements and implementation details, read each profile above. Sentry intentionally rejects local and shared runners: its official installer uses fixed external-volume names. The wrapper claims fresh volumes explicitly, verifies ownership and checks cleanup. It does not prune an existing Docker daemon or modify the operator's workstation.
+
+For the separate loopback browser exercise and video recording, follow the [local rehearsal runbook](profiles/replay/README.md).
 
 ## Publication boundary
 

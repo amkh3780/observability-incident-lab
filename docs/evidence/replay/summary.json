@@ -1,0 +1,54 @@
+{
+  "sourceRevision": "a14fa6334b76d3e0f1b4fc15af10ef89acf3f433",
+  "recordedAt": "2026-12-08T11:11:52.703Z",
+  "scope": "real browser SDKs on loopback; in-memory OpenReplay capture and Sentry envelope verification",
+  "steps": [
+    "capture-start",
+    "dependency-failure-1",
+    "dependency-failure-2",
+    "dependency-recovered",
+    "response-lost",
+    "idempotent-retry"
+  ],
+  "checkoutStatuses": [
+    503,
+    503,
+    201,
+    504,
+    200
+  ],
+  "committedOrders": 2,
+  "replayMarkers": 6,
+  "replayNetworkStatuses": [
+    503,
+    503,
+    201,
+    504,
+    200
+  ],
+  "sentryEvents": 3,
+  "distinctFingerprints": 2,
+  "checks": {
+    "equalCorrelation": true,
+    "actualReplayDomRecords": true,
+    "inputCanaryAbsent": true,
+    "sentryCanaryAbsent": true,
+    "noExternalRequests": true,
+    "noReplayUpload": true,
+    "noDuplicateOrder": true
+  },
+  "files": {
+    "checkout-walkthrough.webm": {
+      "bytes": 1664278,
+      "sha256": "bb1f47c0d91c847763ebe8c6640fcc9e15ed56fdd61736de77a43386d6f87829"
+    },
+    "dependency-outage.png": {
+      "bytes": 72894,
+      "sha256": "2c17eb159f407f6c536624c5ae393e45c69fc9c7768635ada8bf7ee9b52430ce"
+    },
+    "verified-recovery.png": {
+      "bytes": 98829,
+      "sha256": "07d31b767ae32fbe28a104fdb76fb581e265a8490898b64718d2def14d7450da"
+    }
+  }
+}
