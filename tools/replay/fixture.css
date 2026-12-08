@@ -1,0 +1,26 @@
+:root {
+  color-scheme: dark;
+  font: 16px/1.5 system-ui, sans-serif;
+  background: #101923;
+  color: #e8f2f7;
+}
+body { margin: 0; }
+main { max-width: 1152px; margin: auto; padding: 32px; }
+header { border-bottom: 1px solid #405463; padding-bottom: 18px; margin-bottom: 24px; }
+header p { color: #9abdc9; margin: 0; }
+h1 { margin: 5px 0; font-size: 38px; }
+h2 { margin: 0 0 12px; font-size: 22px; }
+.columns { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 5fr); gap: 20px; }
+section { border: 1px solid #405463; background: #172530; border-radius: 12px; padding: 20px; }
+.controls { display: grid; gap: 9px; }
+label { font-size: 14px; color: #b6cfd8; }
+button, input { font: inherit; border-radius: 7px; padding: 7px 12px; border: 1px solid #5b7d88; color: inherit; }
+button { background: #245c67; text-align: left; }
+button:disabled { opacity: .48; }
+button:enabled { cursor: pointer; }
+input { background: #101923; }
+ol { padding-left: 24px; min-height: 150px; }
+li { padding: 3px 0; }
+.status, #proof { color: #9ce4ce; font-weight: 650; }
+#case { color: #b6cfd8; font: 14px monospace; }
+@media (max-width: 700px) { .columns { grid-template-columns: 1fr; } }

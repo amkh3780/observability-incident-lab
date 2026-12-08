@@ -1,0 +1,12 @@
+{
+  "name": "local-browser-incident-rehearsal",
+  "private": true,
+  "type": "module",
+  "scripts": {"rehearse": "node run.mjs"},
+  "dependencies": {
+    "@openreplay/tracker": "19.2.0",
+    "@sentry/browser": "11.24.0",
+    "esbuild": "0.28.2",
+    "playwright": "1.65.2"
+  }
+}
