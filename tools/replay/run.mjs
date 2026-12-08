@@ -22,6 +22,9 @@ const envelopes = new Map();
 let ingestRequests = 0;
 let rejectedEnvelopes = 0;
 let fixtureReachedCheckout = 0;
+let stage = 'initialize';
+let envelopeStage = 'none';
+let pageErrorClass = 'none';
 
 function json(res, status, value) {
   res.writeHead(status, {'Content-Type': 'application/json; charset=utf-8'});
@@ -40,21 +43,25 @@ async function body(req) {
 }
 
 function acceptEnvelope(raw) {
+  envelopeStage = 'shape-and-privacy';
   assert.ok(!raw.includes(canary));
   const [header, item, payload, ...rest] = raw.trimEnd().split('\n');
   assert.equal(rest.length, 0);
   const event = JSON.parse(payload);
   const phase = event.tags?.phase;
   assert.ok(Object.hasOwn(failures, phase) && !envelopes.has(phase));
+  envelopeStage = 'envelope-identity';
   const expected = failures[phase];
   assert.equal(JSON.parse(item).type, 'event');
   assert.match(event.event_id, /^[a-f0-9]{32}$/);
   assert.equal(JSON.parse(header).event_id, event.event_id);
   // Sentry adds SDK metadata during serialization. Event-specific values are closed.
+  envelopeStage = 'event-field-allowlist';
   assert.ok(Object.keys(event).every(key => [
     'event_id', 'timestamp', 'platform', 'level', 'environment',
     'release', 'tags', 'fingerprint', 'exception', 'sdk',
   ].includes(key)));
+  envelopeStage = 'event-values';
   assert.deepEqual(event.tags, {lab_case: caseId, phase});
   assert.equal(event.platform, 'javascript');
   assert.equal(event.level, 'error');
@@ -65,6 +72,7 @@ function acceptEnvelope(raw) {
     type: expected.type, value: 'Synthetic checkout HTTP ' + expected.status,
   }]});
   envelopes.set(phase, expected.fingerprint);
+  envelopeStage = 'accepted';
 }
 
 async function invoice(req, res) {
@@ -173,25 +181,36 @@ async function run() {
     page.setDefaultTimeout(10000);
     const video = page.video();
     const status = text => page.getByText(text, {exact: true}).waitFor();
+    page.on('pageerror', error => {
+      pageErrorClass = ['SyntaxError', 'TypeError', 'ReferenceError', 'Error'].includes(error.name)
+        ? error.name : 'other';
+    });
+    stage = 'fixture-ready';
     await page.goto(origin);
     await page.waitForFunction(() => window.labReady === true);
     await sleep(1400);
+    stage = 'capture-start';
     await page.getByRole('button', {name: 'Start offline capture'}).click();
     await status('OpenReplay recording to memory');
     await page.getByLabel('Private fixture input').fill(canary);
     await sleep(1300);
+    stage = 'dependency-outage';
     await page.getByRole('button', {name: 'Fail dependency twice'}).click();
     await status('HTTP 503 twice · no orders committed');
     await page.screenshot({path: join(capture, 'dependency-outage.png')});
     await sleep(2600);
+    stage = 'dependency-recovery';
     await page.getByRole('button', {name: 'Restore dependency'}).click();
     await status('HTTP 201 · dependency recovered');
     await sleep(2200);
+    stage = 'idempotent-retry';
     await page.getByRole('button', {name: 'Retry a committed write'}).click();
     await status('HTTP 504 → 200 · retry reused the original order');
     await sleep(2600);
+    stage = 'sdk-proof';
     await page.getByRole('button', {name: 'Verify capture and stop'}).click();
     await status('Offline capture stopped · recovery verified');
+    stage = 'verify';
     const result = await page.evaluate(() => window.labResult);
     assert.deepEqual(result, {
       markers: steps.map(phase => ({phase, sameCase: true})),
@@ -209,6 +228,7 @@ async function run() {
     );
     await page.screenshot({path: join(capture, 'verified-recovery.png')});
     await sleep(3500);
+    stage = 'finalize-recording';
     await context.close();
     await video.saveAs(join(capture, 'checkout-walkthrough.webm'));
     await rm(join(capture, 'video'), {recursive: true});
@@ -248,6 +268,7 @@ async function run() {
 
 run().catch(error => {
   // Stage and assertion class only. Browser exceptions can contain fixture data.
-  console.error('Rehearsal failed (' + error.name + '); no evidence published.');
+  console.error('Rehearsal failed at ' + stage + ' (' + error.name + '); no evidence published.');
+  console.error(JSON.stringify({pageErrorClass, envelopeStage, rejectedEnvelopes, acceptedEnvelopes: envelopes.size}));
   process.exitCode = 1;
 });
