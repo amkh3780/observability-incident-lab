@@ -4,12 +4,21 @@ import {failures, labels} from './contract.mjs';
 
 const element = id => document.getElementById(id);
 const show = text => {element('status').textContent = text;};
+if (location.hostname !== '127.0.0.1' || location.protocol !== 'http:') {
+  throw new Error('Only the local HTTP fixture is supported');
+}
 const settings = await fetch('/settings').then(response => response.json());
+const transport = new URL(settings.dsn);
+if (transport.host !== location.host || transport.protocol !== location.protocol) {
+  throw new Error('SDK endpoint must be loopback fixture');
+}
 element('case').textContent = `Lab case: ${settings.caseId}`;
 
 // Keep the loopback destination explicit even if the tracker is upgraded.
 const tracker = new OpenReplay({
   projectKey: 'offline-lab',
+  // The documented local-testing exception is only reached on 127.0.0.1.
+  __DISABLE_SECURE_MODE: true,
   ingestPoint: location.origin + '/disabled-ingest',
   defaultInputMode: 2,
   obscureTextEmails: true,
@@ -51,10 +60,6 @@ Sentry.init({
 
 let recording;
 let privacyFixture = '';
-const transport = new URL(settings.dsn);
-if (transport.host !== location.host || transport.protocol !== location.protocol) {
-  throw new Error('SDK endpoint must be loopback fixture');
-}
 
 function mark(phase) {
   tracker.event(phase, settings.caseId);
@@ -94,8 +99,8 @@ function bind(id, next, action) {
   });
 }
 
-bind('start', 'outage', () => {
-  recording = tracker.startOfflineRecording({}, () => {
+bind('start', 'outage', async () => {
+  recording = await tracker.startOfflineRecording({}, () => {
     throw new Error('The offline session must never upload');
   });
   if (typeof recording?.getBuffer !== 'function') throw new Error('Offline capture unavailable');
