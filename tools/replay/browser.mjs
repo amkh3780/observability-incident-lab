@@ -59,6 +59,7 @@ Sentry.init({
 });
 
 let recording;
+let trackerApp;
 let privacyFixture = '';
 
 function mark(phase) {
@@ -93,7 +94,8 @@ function bind(id, next, action) {
     try {
       await action();
       if (next) element(next).disabled = false;
-    } catch {
+    } catch (error) {
+      window.labFailure = ['Error', 'TypeError', 'ReferenceError'].includes(error.name) ? error.name : 'other';
       show('Rehearsal stopped: a verification failed');
     }
   });
@@ -103,7 +105,8 @@ bind('start', 'outage', async () => {
   recording = await tracker.startOfflineRecording({}, () => {
     throw new Error('The offline session must never upload');
   });
-  if (typeof recording?.getBuffer !== 'function') throw new Error('Offline capture unavailable');
+  trackerApp = tracker.use(app => app);
+  if (!trackerApp || typeof recording?.getBuffer !== 'function') throw new Error('Offline capture unavailable');
   mark('capture-start');
   show('OpenReplay recording to memory');
 });
@@ -138,14 +141,18 @@ bind('retry', 'finish', async () => {
 
 bind('finish', null, async () => {
   const result = await Sentry.flush(4000);
-  const messages = recording.getBuffer();
+  // Tracker 19.2 returns unbound methods. The extension callback supplies their receiver.
+  const messages = recording.getBuffer.call(trackerApp);
+  const eventType = Messages.CustomEvent('', '')[0];
+  const elementType = Messages.CreateElementNode(0, 0, 0, 'div', false)[0];
   const markers = messages
-    .filter(message => message[0] === Messages.Type.CustomEvent && Object.hasOwn(labels, message[1]))
+    .filter(message => message[0] === eventType && Object.hasOwn(labels, message[1]))
     .map(message => ({phase: message[1], sameCase: message[2] === settings.caseId}));
-  const domCaptured = messages.some(message => message[0] === Messages.Type.CreateElementNode);
+  const domCaptured = messages.some(message => message[0] === elementType);
   const safe = !JSON.stringify(messages).includes(privacyFixture);
-  recording.setBuffer([]);
+  recording.setBuffer.call(trackerApp, []);
   tracker.discard();
+  window.labCaptureChecks = {domCaptured, safe, count: markers.length};
   const response = await fetch('/proof');
   const proof = await response.json();
   if (!result || !safe || !domCaptured || !proof.envelopesVerified || markers.length !== 6) {

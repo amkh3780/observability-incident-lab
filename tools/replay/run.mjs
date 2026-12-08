@@ -209,7 +209,22 @@ async function run() {
     await sleep(2600);
     stage = 'sdk-proof';
     await page.getByRole('button', {name: 'Verify capture and stop'}).click();
-    await status('Offline capture stopped · recovery verified');
+    try {
+      await status('Offline capture stopped · recovery verified');
+    } catch (error) {
+      const flags = await page.evaluate(() => ({
+        failure: window.labFailure,
+        checks: window.labCaptureChecks,
+      }));
+      const {checks = {}} = flags;
+      console.error(JSON.stringify({
+        captureFailure: ['Error', 'TypeError', 'ReferenceError'].includes(flags.failure) ? flags.failure : 'other',
+        checkedDOM: checks.domCaptured === true,
+        checkedPrivacy: checks.safe === true,
+        markers: Number.isSafeInteger(checks.count) && checks.count >= 0 && checks.count <= 100 ? checks.count : null,
+      }));
+      throw error;
+    }
     stage = 'verify';
     const result = await page.evaluate(() => window.labResult);
     assert.deepEqual(result, {
