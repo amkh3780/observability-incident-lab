@@ -29,8 +29,10 @@ const tracker = new OpenReplay({
     sanitizer(data) {
       const url = new URL(data.url, location.origin);
       if (url.origin !== location.origin || url.pathname !== '/checkout') return null;
-      data.url = url.origin + url.pathname;
-      return data;
+      return {
+        method: data.method, status: data.status, url: url.origin + url.pathname,
+        request: {headers: {}}, response: {headers: {}},
+      };
     },
   },
 });
@@ -148,19 +150,23 @@ bind('finish', null, async () => {
   const markers = messages
     .filter(message => message[0] === eventType && Object.hasOwn(labels, message[1]))
     .map(message => ({phase: message[1], sameCase: message[2] === settings.caseId}));
+  const requestType = Messages.NetworkRequest('fetch', '', '', '', '', 0, 0, 0, 0)[0];
+  const networkStatuses = messages
+    .filter(message => message[0] === requestType && message[3] === location.origin + '/checkout')
+    .map(message => message[6]);
   const domCaptured = messages.some(message => message[0] === elementType);
   const safe = !JSON.stringify(messages).includes(privacyFixture);
   recording.setBuffer.call(trackerApp, []);
   tracker.discard();
-  window.labCaptureChecks = {domCaptured, safe, count: markers.length};
+  window.labCaptureChecks = {domCaptured, safe, count: markers.length, requests: networkStatuses.length};
   const response = await fetch('/proof');
   const proof = await response.json();
-  if (!result || !safe || !domCaptured || !proof.envelopesVerified || markers.length !== 6) {
+  if (!result || !safe || !domCaptured || !proof.envelopesVerified || markers.length !== 6 || networkStatuses.length !== 5) {
     throw new Error('SDK proof failed');
   }
-  element('proof').textContent = 'Verified: 6 replay markers · 3 Sentry events · private marker absent';
+  element('proof').textContent = 'Verified: 6 OpenReplay markers · 5 HTTP captures · 3 Sentry events · privacy passed';
   show('Offline capture stopped · recovery verified');
-  window.labResult = {markers, domCaptured, replayCanaryAbsent: safe, uploadedReplay: false};
+  window.labResult = {markers, networkStatuses, domCaptured, replayCanaryAbsent: safe, uploadedReplay: false};
 });
 
 window.labReady = true;

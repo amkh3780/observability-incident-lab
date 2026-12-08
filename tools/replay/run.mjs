@@ -188,7 +188,7 @@ async function run() {
     stage = 'fixture-ready';
     await page.goto(origin);
     await page.waitForFunction(() => window.labReady === true);
-    await sleep(1400);
+    await sleep(2200);
     stage = 'capture-start';
     await page.getByRole('button', {name: 'Start offline capture'}).click();
     await status('OpenReplay recording to memory');
@@ -198,15 +198,15 @@ async function run() {
     await page.getByRole('button', {name: 'Fail dependency twice'}).click();
     await status('HTTP 503 twice · no orders committed');
     await page.screenshot({path: join(capture, 'dependency-outage.png')});
-    await sleep(2600);
+    await sleep(3400);
     stage = 'dependency-recovery';
     await page.getByRole('button', {name: 'Restore dependency'}).click();
     await status('HTTP 201 · dependency recovered');
-    await sleep(2200);
+    await sleep(3200);
     stage = 'idempotent-retry';
     await page.getByRole('button', {name: 'Retry a committed write'}).click();
     await status('HTTP 504 → 200 · retry reused the original order');
-    await sleep(2600);
+    await sleep(3400);
     stage = 'sdk-proof';
     await page.getByRole('button', {name: 'Verify capture and stop'}).click();
     try {
@@ -221,6 +221,7 @@ async function run() {
         captureFailure: ['Error', 'TypeError', 'ReferenceError'].includes(flags.failure) ? flags.failure : 'other',
         checkedDOM: checks.domCaptured === true,
         checkedPrivacy: checks.safe === true,
+        networkRecords: Number.isSafeInteger(checks.requests) && checks.requests >= 0 && checks.requests <= 100 ? checks.requests : null,
         markers: Number.isSafeInteger(checks.count) && checks.count >= 0 && checks.count <= 100 ? checks.count : null,
       }));
       throw error;
@@ -229,6 +230,7 @@ async function run() {
     const result = await page.evaluate(() => window.labResult);
     assert.deepEqual(result, {
       markers: steps.map(phase => ({phase, sameCase: true})),
+      networkStatuses: [503, 503, 201, 504, 200],
       domCaptured: true, replayCanaryAbsent: true, uploadedReplay: false,
     });
     assert.deepEqual(responses, [503, 503, 201, 504, 200]);
@@ -242,7 +244,7 @@ async function run() {
       Object.fromEntries(Object.entries(failures).map(([phase, failure]) => [phase, failure.fingerprint])),
     );
     await page.screenshot({path: join(capture, 'verified-recovery.png')});
-    await sleep(3500);
+    await sleep(4600);
     stage = 'finalize-recording';
     await context.close();
     await video.saveAs(join(capture, 'checkout-walkthrough.webm'));
@@ -258,7 +260,8 @@ async function run() {
       sourceRevision, recordedAt: new Date().toISOString(),
       scope: 'real browser SDKs on loopback; in-memory OpenReplay capture and Sentry envelope verification',
       steps, checkoutStatuses: responses, committedOrders: orders.size,
-      replayMarkers: result.markers.length, sentryEvents: envelopes.size,
+      replayMarkers: result.markers.length, replayNetworkStatuses: result.networkStatuses,
+      sentryEvents: envelopes.size,
       distinctFingerprints: new Set(envelopes.values()).size,
       checks: {
         equalCorrelation: true, actualReplayDomRecords: true, inputCanaryAbsent: true,
