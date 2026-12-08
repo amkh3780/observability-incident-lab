@@ -60,10 +60,14 @@ The original 1280 × 720 browser video shows the checkout fixture and its timeli
 
 ![Local checkout after recovery and verification of both SDKs](replay/verified-recovery.png)
 
+## Native local OpenReplay and Sentry
+
+The December 8, 2026 run verified playback in the self-hosted OpenReplay player and triage in the native Sentry interface. The report includes the OpenReplay walkthrough, Replay, Network and Performance screenshots, and the Sentry Issues and Resolved screenshots. [Native local test report](native-local/README.md)
+
 ## Publication and cleanup
 
 The hosted reports require every declared security check and cleanup result to pass before artifact upload. The local browser report verifies the scenario, the SDK messages and the media files. Published media consists of original screenshots and the local browser walkthrough, each with an aggregate summary. Raw logs, server configuration, credentials, signing keys, cookies, browser state and runtime source archives are excluded.
 
-ELK verifies removal of owned containers, network, volumes, newly pulled images, browsers and private runtime. Sentry verifies owned containers, network, volumes, browsers, private runtime and allocated swap; image layers/build cache can remain until its disposable VM is discarded. Heavy profiles were run on separate hosted VMs, not the operator's workstation.
+ELK verifies removal of owned containers, network, volumes, newly pulled images, browsers and private runtime. Sentry verifies owned containers, network, volumes, browsers, private runtime and allocated swap; image layers/build cache can remain until its disposable VM is discarded. The hosted ELK and Sentry reports came from separate GitHub-hosted VMs. The native local report covers the workstation's dedicated kind cluster and QEMU guest.
 
 PNG structure, metadata and hashes are validated automatically. Visual review checked the actual dashboard rendering and visible content; no comprehensive detection of secrets drawn into pixels is claimed.

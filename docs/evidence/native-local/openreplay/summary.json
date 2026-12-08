@@ -1,0 +1,42 @@
+{
+  "checkoutStatuses": [
+    503,
+    503,
+    201,
+    504,
+    200
+  ],
+  "committedOrders": 2,
+  "files": {
+    "openreplay-native-network.png": {
+      "bytes": 159775,
+      "sha256": "964bbf62c3c3d6c03a73fd3364664c1dec68a0cb8a8dc46ace0d539746fcfa88"
+    },
+    "openreplay-native-performance.png": {
+      "bytes": 161658,
+      "sha256": "f58c00e0ae0d630e24203bff50129a93663a8e27fb1851b76787c3ed169e3f31"
+    },
+    "openreplay-native-player.png": {
+      "bytes": 139795,
+      "sha256": "5b190c5d122f490bb6830e58ed4203786da061130c414dea066b6ffc5e084569"
+    },
+    "openreplay-native-walkthrough.webm": {
+      "bytes": 623824,
+      "sha256": "3a0040495cf2bc043f7ca49693264a3be1b081bb81d3234c6f2c78261005e6e5"
+    }
+  },
+  "fixtureSourceRevision": "912236eb9c4910e1c815835db24dccaab2dfda8e",
+  "nativeHarnessSha256": "a367815da86fba3b7f090eca948f30792aa5b9c57d479b9d83a5baa3f0139b62",
+  "nativeRecordedDOMVisible": true,
+  "nativeRecoveryAndIdempotentRetryVisible": true,
+  "openReplayChartCommit": "7b09a9b02e27365d854cfced101ad59e8bd123de",
+  "openReplayVersion": "1.28.0",
+  "panelsOpened": {
+    "network": true,
+    "performance": true
+  },
+  "recordedAt": "2026-12-08T12:34:28.533Z",
+  "scenario": "synthetic native OpenReplay checkout",
+  "syntheticCanaryAbsentFromVisibleTextAndInputValues": true,
+  "videoTrimmedLeadingSeconds": 19
+}

@@ -57,3 +57,7 @@ jobs:
           if [ -f docs/evidence/replay/summary.json ]; then
             python3 tools/security/check_replay_evidence.py docs/evidence/replay
           fi
+      - name: Verify the native local evidence bundles
+        run: |
+          python3 tools/security/check_replay_evidence.py --native docs/evidence/native-local/openreplay
+          python3 tools/security/check_evidence.py --profile sentry --directory docs/evidence/native-local/sentry
