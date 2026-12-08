@@ -13,6 +13,7 @@ Disposable incident-response exercises for authenticated Elastic Stack log inves
 | Elastic Stack 9.5.7 | 40 baseline requests → 40 burst requests including 20 synthetic 503 errors → 40 recovered requests | Three native Kibana dashboard captures; exact per-phase backend counts and redaction checks |
 | Sentry 26.11.0, errors-only | Three synthetic SDK exceptions with an explicit shared fingerprint → grouped issue → resolved issue | Actual issue list and resolved issue detail; SDK and stored-event privacy checks |
 | Local OpenReplay and Sentry SDKs | Checkout outage → recovery → retry after a committed response is lost | Verified SDK payloads, original browser images and walkthrough |
+| Native local OpenReplay and Sentry | Replay the checkout incident in OpenReplay and triage grouped SDK errors in Sentry | [Native walkthrough, five dashboard captures and test reports](docs/evidence/native-local/README.md) |
 
 These are functional investigations. Synthetic durations and error rates do not measure production capacity, availability, or an optimization speedup. Errors-only excludes tracing, profiling and session replay. ELK images are pinned by digest; Sentry installer source is pinned by commit and archive SHA256, with separately digest-pinned Nginx 1.31.10 and Relay 26.11.0 overrides; the other upstream image release tags remain mutable.
 
